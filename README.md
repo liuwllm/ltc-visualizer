@@ -69,7 +69,16 @@ so expect less. The poller logs the measured projection every hour.
 **Older data:** the earlier format (one document per feed version, trimmed
 protobuf in `tu` / `vp`, in `ltc.snapshots` and `ltc.vehicle_positions`) is
 no longer written. Those collections expire through their own TTL index;
-decode them with `db.decode_snapshot(snapshot)`.
+decode them with `db.decode_snapshot(snapshot)`. To convert them into the new
+collections (safe to rerun; `--dry-run` only counts):
+
+```bash
+docker compose run --rm poller python migrate_snapshots.py
+```
+
+Converted documents have `migratedFrom: "snapshots"` and less detail: only the
+next stop's arrival, no `scheduledTime`, and old placeholder `0` delays become
+`null`. `collector/migrate_snapshots.py` lists every difference.
 
 ## Backend metrics
 

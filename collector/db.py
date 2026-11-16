@@ -41,6 +41,10 @@ null, never a placeholder like 0.
       rawVehiclePosition: Binary  # gtfs_realtime_pb2.VehiclePosition, untrimmed
     }
 
+Documents converted from the old collections by migrate_snapshots.py also
+have `migratedFrom` (the old collection's name); they carry less detail (see
+that script).
+
 Each collection has a unique {vehicleId, feedTimestamp} index, so a feed
 version is never stored twice for a vehicle (e.g. two pollers, or a retried
 insert that had actually succeeded), plus a TTL index on feedTimestamp.

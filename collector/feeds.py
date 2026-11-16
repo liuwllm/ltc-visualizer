@@ -183,7 +183,7 @@ def _stop_doc(stop_update: gtfs.TripUpdate.StopTimeUpdate) -> dict:
     }
 
 
-def _stop_delay(stop: dict) -> int | None:
+def stop_delay(stop: dict) -> int | None:
     """Departure delay, else arrival delay: at timing points a bus can arrive
     late but leave on time, and on-time is measured on departure."""
     for event in (stop["departure"], stop["arrival"]):
@@ -197,31 +197,40 @@ def trip_update_documents(
 ) -> list[dict]:
     """One document per bus: its current trip (see select_current_trips)."""
     received = feed_time(feed)
-    documents = []
-    for vehicle_id, (trip_update, next_stop) in select_current_trips(
-        feed, vehicle_trips
-    ).items():
-        trip = trip_update.trip
-        next_stop_doc = _stop_doc(next_stop)
-        documents.append({
-            "feedTimestamp": received,
-            "updateTimestamp": _optional_time(trip_update, "timestamp"),
-            "vehicleId": vehicle_id,
-            "vehicleLabel": trip_update.vehicle.label or None,
-            "tripId": trip.trip_id or None,
-            "routeId": trip.route_id or None,
-            "routeNumber": route_number(trip.route_id) if trip.route_id else None,
-            "startDate": trip.start_date or None,
-            "startTime": trip.start_time or None,
-            "directionId": _optional(trip, "direction_id"),
-            "shapeId": trip_update.trip_properties.shape_id or None,
-            "headsign": trip_update.trip_properties.trip_headsign or None,
-            "nextStop": next_stop_doc,
-            "delaySeconds": _stop_delay(next_stop_doc),
-            "stopTimeUpdates": [_stop_doc(stop) for stop in trip_update.stop_time_update],
-            "rawTripUpdate": trip_update.SerializeToString(),
-        })
-    return documents
+    return [
+        trip_update_document(received, vehicle_id, trip_update, next_stop)
+        for vehicle_id, (trip_update, next_stop) in select_current_trips(
+            feed, vehicle_trips
+        ).items()
+    ]
+
+
+def trip_update_document(
+    received: datetime,
+    vehicle_id: str,
+    trip_update: gtfs.TripUpdate,
+    next_stop: gtfs.TripUpdate.StopTimeUpdate,
+) -> dict:
+    trip = trip_update.trip
+    next_stop_doc = _stop_doc(next_stop)
+    return {
+        "feedTimestamp": received,
+        "updateTimestamp": _optional_time(trip_update, "timestamp"),
+        "vehicleId": vehicle_id,
+        "vehicleLabel": trip_update.vehicle.label or None,
+        "tripId": trip.trip_id or None,
+        "routeId": trip.route_id or None,
+        "routeNumber": route_number(trip.route_id) if trip.route_id else None,
+        "startDate": trip.start_date or None,
+        "startTime": trip.start_time or None,
+        "directionId": _optional(trip, "direction_id"),
+        "shapeId": trip_update.trip_properties.shape_id or None,
+        "headsign": trip_update.trip_properties.trip_headsign or None,
+        "nextStop": next_stop_doc,
+        "delaySeconds": stop_delay(next_stop_doc),
+        "stopTimeUpdates": [_stop_doc(stop) for stop in trip_update.stop_time_update],
+        "rawTripUpdate": trip_update.SerializeToString(),
+    }
 
 
 # --------------------------------------------------------------------------- #
