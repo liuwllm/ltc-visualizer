@@ -328,6 +328,23 @@ def check_for_update(database: Database, session: requests.Session) -> str | Non
     return version
 
 
+def import_zip(database: Database, content: bytes) -> str:
+    """Import a static GTFS zip from somewhere other than LTC (e.g. the fake
+    feed from seed_fake_data.py). Returns its version id; a version that is
+    already stored is left as is."""
+    ensure_indexes(database)
+    files = _read_zip(content)
+    version, file_hashes = content_hash(files)
+    if database[VERSIONS].find_one({"_id": version}, projection={"_id": 1}) is None:
+        validators = {
+            "etag": None,
+            "last_modified": None,
+            "last_seen_at": datetime.now(timezone.utc),
+        }
+        _import_version(database, version, content, files, file_hashes, validators)
+    return version
+
+
 def delete_expired_versions(database: Database) -> list[str]:
     """Delete versions no retained snapshot can use; returns their ids.
 

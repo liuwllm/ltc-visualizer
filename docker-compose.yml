@@ -29,6 +29,7 @@ services:
     environment:
       # Set in .env (see .env.example). Uses the service name, not localhost.
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
+      MONGO_DB: ${MONGO_DB:-ltc}
       PYTHONUNBUFFERED: "1"
     depends_on:
       mongo:
@@ -45,6 +46,7 @@ services:
     restart: unless-stopped
     environment:
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
+      MONGO_DB: ${MONGO_DB:-ltc}
     ports:
       # Only reachable from this machine, like Mongo.
       - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
