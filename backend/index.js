@@ -1,5 +1,6 @@
 import express from "express";
 import { MongoClient } from "mongodb";
+import { routeMap } from "./map.js";
 import { METRICS, filterRoute, loadSnapshots, routeIds } from "./metrics.js";
 
 const MONGO_URI = process.env.MONGO_URI ?? "mongodb://localhost:27017";
@@ -62,6 +63,17 @@ app.get("/metrics/:metric{/:routeId}", async (req, res) => {
     ...range(snapshots),
     ...(await METRICS[metric](filterRoute(snapshots, routeId), db)),
   });
+});
+
+// GET /map/routes[?from=ISO&to=ISO]: GeoJSON route lines with each route's
+// average delay over the range (default: the last hour).
+app.get("/map/routes", async (req, res) => {
+  const [from, to] = [req.query.from, req.query.to].map((d) => (d ? new Date(d) : undefined));
+  if ([from, to].some((d) => d && isNaN(d))) {
+    res.status(400).json({ error: "invalid from/to date" });
+    return;
+  }
+  res.json(await routeMap(db, from, to));
 });
 
 const server = app.listen(PORT, () => console.log(`Listening on port ${PORT}`));

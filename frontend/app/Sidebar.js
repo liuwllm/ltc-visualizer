@@ -2,9 +2,12 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { MdShowChart, MdStar } from "react-icons/md";
+import { MdMap, MdShowChart, MdStar } from "react-icons/md";
 
-const LINKS = [{ href: "/metrics", label: "Metrics", icon: MdShowChart }];
+const LINKS = [
+  { href: "/metrics", label: "Metrics", icon: MdShowChart },
+  { href: "/map", label: "Map", icon: MdMap },
+];
 
 export default function Sidebar() {
   const pathname = usePathname();

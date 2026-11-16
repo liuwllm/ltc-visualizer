@@ -18,9 +18,12 @@ docker compose down             # stop (Mongo data is kept in the volume)
 ## Fake data for local testing
 
 `collector/seed_fake_data.py` fills a separate database (`ltc_dev` by
-default) with a simulated day of LTC-like data, ending now: a small fake city
-with 12 routes and ~100 buses at peak, with realistic delays (on average a few
-minutes late, ~20% over 5 min late, a few % early), bunching, buses waiting at
+default) with a simulated day of LTC-like data, ending now. Routes follow the
+real shapes of LTC's 12 busiest routes (main variant in each direction, from
+LTC's static GTFS zip, downloaded like the poller does; `--gtfs-zip PATH` uses
+a saved copy), so they run along London's actual streets. Stops, schedules
+and buses are fake: ~145 buses at peak, with realistic delays (on average ~5
+min late, ~35% over 5 min late, a few % early), bunching, buses waiting at
 terminals, and the quirks of LTC's feeds (missing delays, sparse
 `direction_id`, whole-mph speeds, stop sequences that run ahead). It publishes
 fake GTFS-realtime feeds and stores them through the poller's own code, plus a
@@ -28,12 +31,12 @@ matching fake static GTFS, so the documents match what the poller writes.
 
 ```bash
 docker compose build poller                                       # picks up the script
-docker compose run --rm poller python seed_fake_data.py --reset   # ~1 min, ~120 MB per day
+docker compose run --rm poller python seed_fake_data.py --reset   # ~2 min, ~250 MB per day
 MONGO_DB=ltc_dev docker compose up -d backend                     # point the backend at it
 ```
 
-Options: `--days` (default 1), `--routes`, `--seed` (default 42, same data
-each time), `--db`, `--reset` (start over), and
+Options: `--days` (default 1), `--routes`, `--gtfs-zip`, `--seed` (default 42, same data
+each time for the same GTFS zip), `--db`, `--reset` (start over), and
 `--trip-updates-interval` / `--vehicle-positions-interval`. It refuses a
 database that has realtime data it didn't create, so it won't write into the
 real `ltc` database. Don't run the poller against the seeded database: it

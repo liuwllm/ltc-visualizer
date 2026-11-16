@@ -201,6 +201,85 @@ a {
   font-weight: 500;
 }
 
+/* Route map */
+.map-toolbar {
+  margin-top: 0;
+}
+
+.map-toolbar p {
+  margin-right: auto;
+  font-size: 14px;
+}
+
+.map-wrap {
+  position: relative;
+  height: calc(100vh - 150px);
+  min-height: 420px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+/* Sized rather than absolutely positioned: maplibre-gl.css gives the map
+   container position: relative. */
+.map {
+  width: 100%;
+  height: 100%;
+}
+
+.legend {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 1px 4px rgba(28, 38, 48, 0.12);
+  font-size: 12px;
+}
+
+.legend-title {
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+
+.legend-bar {
+  width: 180px;
+  height: 10px;
+  border-radius: 5px;
+}
+
+.legend-scale {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+.legend-no-data {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--muted);
+}
+
+.legend-no-data span {
+  width: 24px;
+  border-top: 3px dashed;
+}
+
+.route-popup {
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+}
+
+.route-popup strong {
+  color: var(--primary);
+}
+
 /* Phone: sidebar becomes a top bar */
 @media (max-width: 640px) {
   body {
@@ -230,5 +309,9 @@ a {
 
   .main {
     padding: 20px 16px;
+  }
+
+  .map-wrap {
+    height: calc(100vh - 230px);
   }
 }

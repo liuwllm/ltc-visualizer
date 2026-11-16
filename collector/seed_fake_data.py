@@ -1,7 +1,10 @@
 """Seed a local MongoDB with fake, LTC-like data for testing.
 
-Builds a small fake city (routes, stops, shapes, schedules), simulates buses
-running blocks of trips with realistic delays, and publishes GTFS-realtime
+Takes the busiest routes from LTC's static GTFS and follows their real
+shapes (the main variant in each direction), so routes on a map run along
+London's actual streets. Stops, schedules and buses are fake: stops are placed
+every ~350 m along each shape, and buses run blocks of trips with realistic
+delays. It publishes GTFS-realtime
 TripUpdates and VehiclePositions feeds for every 30 s of simulated time, ending
 now. The feeds go through the poller's own code (feeds.py, static_gtfs.py,
 db.py), so the documents are exactly what the poller would store. A matching
@@ -31,6 +34,10 @@ Run (the poller image has the dependencies):
     docker compose run --rm poller python seed_fake_data.py --reset
     # or from the host:  MONGO_URI=mongodb://localhost:27017 python collector/seed_fake_data.py
 
+The shapes come from LTC's static GTFS zip, downloaded from the same URL the
+poller uses; pass --gtfs-zip PATH to use a saved copy (offline, or to keep
+the routes fixed when LTC publishes a new version).
+
 Options: --days (simulated days, default 1), --routes, --seed, --db, --reset,
 --trip-updates-interval / --vehicle-positions-interval (seconds, multiples of
 30; defaults match the poller).
@@ -40,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import collections
 import csv
 import io
 import logging
@@ -52,6 +60,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from google.transit import gtfs_realtime_pb2 as gtfs
+import requests
 from pymongo.database import Database
 
 import db
@@ -59,21 +68,14 @@ import feeds
 import static_gtfs
 
 LOCAL_TZ = ZoneInfo("America/Toronto")
-CENTER_LAT, CENTER_LON = 42.9849, -81.2453  # London, Ontario
 M_PER_DEG_LAT = 111_320
 MPH = 0.44704  # m/s
 
-ROUTE_IDS = ["01", "02", "03", "04", "06", "07", "10", "13", "15", "17",
-             "20", "27", "31", "33", "102", "106"]
 STREETS = ["Maple", "Oak", "Cedar", "Elm", "Pine", "Birch", "Willow", "Ash",
            "Spruce", "Hickory", "Chestnut", "Poplar", "Walnut", "Alder",
            "Laurel", "Juniper", "Hawthorn", "Linden", "Sycamore", "Magnolia",
            "Cypress", "Hemlock", "Larch", "Beech", "Rowan", "Aspen",
            "Tamarack", "Dogwood", "Redbud", "Sumac"]
-TERMINALS = ["Downtown", "North Campus", "East Mall", "West Plaza",
-             "South Station", "Hospital", "Industrial Park", "College",
-             "Lakeside", "Fairgrounds", "Riverside", "Airport Road"]
-
 SERVICE_START_S = 5 * 3600 + 30 * 60  # first trips, seconds after local midnight
 SERVICE_END_S = 23 * 3600 + 30 * 60  # last trip starts before this
 CRUISE_MPS = 8.5  # scheduled running speed between stops (~30 km/h)
@@ -184,12 +186,6 @@ class Network:
     reports_status: dict[str, bool]
 
 
-def _to_lat_lon(x: float, y: float) -> tuple[float, float]:
-    lat = CENTER_LAT + y / M_PER_DEG_LAT
-    lon = CENTER_LON + x / (M_PER_DEG_LAT * math.cos(math.radians(CENTER_LAT)))
-    return lat, lon
-
-
 def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     d_lambda = math.radians(lon2 - lon1)
@@ -205,22 +201,70 @@ def _cumulative(points: list[tuple[float, float]]) -> list[float]:
     return dist
 
 
-def _route_line(rng: random.Random, angle: float) -> list[tuple[float, float]]:
-    """A wiggly line across the city, near the centre, every ~100 m."""
-    length = rng.uniform(8000, 14000)
-    ox, oy = rng.uniform(-1500, 1500), rng.uniform(-1500, 1500)
-    dx, dy = math.cos(angle), math.sin(angle)
-    waypoints = []
-    for k in range(7):
-        t = -length / 2 + length * k / 6
-        wiggle = rng.uniform(-500, 500) if 0 < k < 6 else 0
-        waypoints.append((ox + dx * t - dy * wiggle, oy + dy * t + dx * wiggle))
-    points = [waypoints[0]]
-    for (x1, y1), (x2, y2) in zip(waypoints, waypoints[1:]):
-        steps = max(1, int(math.hypot(x2 - x1, y2 - y1) // 100))
-        points += [(x1 + (x2 - x1) * s / steps, y1 + (y2 - y1) * s / steps)
-                   for s in range(1, steps + 1)]
-    return [_to_lat_lon(x, y) for x, y in points]
+@dataclass
+class RealRoute:
+    """A route from LTC's static GTFS: its main shape in each direction."""
+    route_id: str
+    long_name: str
+    color: str
+    shapes: list[tuple[str, str, list[tuple[float, float]]]]  # [(shape id, headsign, [(lat, lon)])]
+
+
+def load_static_gtfs(source: str) -> dict[str, bytes]:
+    """The files in a static GTFS zip, from a URL or a local path."""
+    if source.startswith(("http://", "https://")):
+        log.info("Downloading static GTFS from %s", source)
+        response = requests.get(source, timeout=static_gtfs.HTTP_TIMEOUT_S)
+        response.raise_for_status()
+        content = response.content
+    else:
+        with open(source, "rb") as file:
+            content = file.read()
+    return static_gtfs._read_zip(content)
+
+
+def real_routes(files: dict[str, bytes], count: int) -> list[RealRoute]:
+    """The `count` busiest routes that run in both directions, each with the
+    shape most of its trips use in each direction (short-turns and other
+    variants are left out)."""
+    trips_per_shape: collections.Counter = collections.Counter()
+    headsigns: dict[str, str] = {}
+    for row in static_gtfs._rows(files, "trips.txt"):
+        if row.get("shape_id") and row.get("direction_id") in ("0", "1"):
+            trips_per_shape[(row["route_id"], int(row["direction_id"]), row["shape_id"])] += 1
+            headsigns.setdefault(row["shape_id"], row.get("trip_headsign") or "")
+    main_shape: dict[tuple[str, int], tuple[int, str]] = {}
+    trips_per_route: collections.Counter = collections.Counter()
+    for (route_id, direction, shape_id), trips in trips_per_shape.items():
+        trips_per_route[route_id] += trips
+        if trips > main_shape.get((route_id, direction), (0, ""))[0]:
+            main_shape[(route_id, direction)] = (trips, shape_id)
+    candidates = sorted(
+        (r for r in trips_per_route if (r, 0) in main_shape and (r, 1) in main_shape),
+        key=lambda r: (-trips_per_route[r], r),
+    )
+    if count > len(candidates):
+        log.warning("Only %d routes run in both directions; using all of them", len(candidates))
+    chosen = candidates[:count]
+
+    needed = {main_shape[(r, d)][1] for r in chosen for d in (0, 1)}
+    shapes = {
+        doc["shape_id"]: [(lat, lon) for lon, lat in doc["points"]]
+        for doc in static_gtfs._shape_docs(files, "")
+        if doc["shape_id"] in needed
+    }
+    info = {row["route_id"]: row for row in static_gtfs._rows(files, "routes.txt")}
+    routes = []
+    for route_id in chosen:
+        row = info.get(route_id, {})
+        directions = [main_shape[(route_id, d)][1] for d in (0, 1)]
+        routes.append(RealRoute(
+            route_id,
+            row.get("route_long_name") or "",
+            row.get("route_color") or "005DAA",
+            [(shape_id, headsigns[shape_id], shapes[shape_id]) for shape_id in directions],
+        ))
+    return sorted(routes, key=lambda r: (len(feeds.route_number(r.route_id)), feeds.route_number(r.route_id)))
 
 
 def _schedule(pattern: Pattern) -> None:
@@ -237,7 +281,8 @@ def _schedule(pattern: Pattern) -> None:
         pattern.depart.append(arrive + hold)
 
 
-def build_network(rng: random.Random, route_count: int) -> Network:
+def build_network(rng: random.Random, real: list[RealRoute]) -> Network:
+    """Fake stops and schedules along real LTC route shapes."""
     stops: list[Stop] = []
     stop_ids: set[str] = set()
 
@@ -254,26 +299,19 @@ def build_network(rng: random.Random, route_count: int) -> Network:
         return stop
 
     routes = []
-    for k, route_id in enumerate(ROUTE_IDS[:route_count]):
-        angle = math.pi * k / route_count + rng.uniform(-0.2, 0.2)
-        points = _route_line(rng, angle)
-        dist = _cumulative(points)
-        stop_dist = [0.0]
-        while (next_dist := stop_dist[-1] + rng.uniform(STOP_SPACING_M - 100, STOP_SPACING_M + 100)) < dist[-1] - 150:
-            stop_dist.append(next_dist)
-        stop_dist.append(dist[-1])
-        start, end = rng.sample(TERMINALS, 2)
-        outbound = Pattern(str(170000 + 2 * k), f"{feeds.route_number(route_id)} {end}",
-                           points, dist, [], stop_dist, [], [])
-        outbound.stops = [new_stop(*outbound.point_at(d)[:2]) for d in stop_dist]
-        back_points = points[::-1]
-        inbound = Pattern(str(170001 + 2 * k), f"{feeds.route_number(route_id)} {start}",
-                          back_points, _cumulative(back_points), outbound.stops[::-1],
-                          [dist[-1] - d for d in reversed(stop_dist)], [], [])
-        for pattern in (outbound, inbound):
+    for real_route in real:
+        patterns = []
+        for shape_id, headsign, points in real_route.shapes:
+            dist = _cumulative(points)
+            stop_dist = [0.0]
+            while (next_dist := stop_dist[-1] + rng.uniform(STOP_SPACING_M - 100, STOP_SPACING_M + 100)) < dist[-1] - 150:
+                stop_dist.append(next_dist)
+            stop_dist.append(dist[-1])
+            pattern = Pattern(shape_id, headsign, points, dist, [], stop_dist, [], [])
+            pattern.stops = [new_stop(*pattern.point_at(d)[:2]) for d in stop_dist]
             _schedule(pattern)
-        routes.append(Route(route_id, f"{start} - {end}", "%06X" % rng.randrange(0x1000000),
-                            [outbound, inbound]))
+            patterns.append(pattern)
+        routes.append(Route(real_route.route_id, real_route.long_name, real_route.color, patterns))
 
     trips = []
     for route in routes:
@@ -719,7 +757,10 @@ def main() -> None:
     parser.add_argument("--days", type=float, default=1.0,
                         help="simulated days, ending now (default 1)")
     parser.add_argument("--routes", type=int, default=12,
-                        help=f"number of routes, up to {len(ROUTE_IDS)} (default 12)")
+                        help="number of routes, busiest first (default 12)")
+    parser.add_argument("--gtfs-zip", default=static_gtfs.STATIC_GTFS_URL,
+                        help="static GTFS zip (URL or path) whose route shapes to follow "
+                             "(default: LTC's, as the poller downloads)")
     parser.add_argument("--seed", type=int, default=42, help="random seed (default 42)")
     parser.add_argument("--reset", action="store_true",
                         help="drop the seeded database first")
@@ -729,8 +770,8 @@ def main() -> None:
     for interval in (args.trip_updates_interval, args.vehicle_positions_interval):
         if interval <= 0 or interval % FEED_PERIOD_S:
             parser.error(f"intervals must be positive multiples of {FEED_PERIOD_S} s")
-    if not 1 <= args.routes <= len(ROUTE_IDS):
-        parser.error(f"--routes must be 1-{len(ROUTE_IDS)}")
+    if args.routes < 1:
+        parser.error("--routes must be at least 1")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     rng = random.Random(args.seed)
@@ -739,7 +780,7 @@ def main() -> None:
     first_day = datetime.fromtimestamp(start, LOCAL_TZ).date() - timedelta(days=1)
     last_day = datetime.fromtimestamp(end, LOCAL_TZ).date()
 
-    network = build_network(rng, args.routes)
+    network = build_network(rng, real_routes(load_static_gtfs(args.gtfs_zip), args.routes))
     log.info("Fake network: %d routes, %d stops, %d trips/day, %d buses",
              len(network.routes), len(network.stops), len(network.trips), len(network.blocks))
     days = []
