@@ -1,4 +1,4 @@
-"""Poll LTC's feeds and store trimmed copies in MongoDB.
+"""Poll LTC's feeds and store one document per vehicle in MongoDB.
 
 Each feed is its own job, in its own thread, with its own HTTP session,
 schedule, ETag, de-duplication and backoff, so a slow or failing feed never
@@ -8,11 +8,12 @@ holds up the others:
 * VehiclePositions  every VEHICLE_POSITIONS_POLL_INTERVAL_S -> vehicle positions collection
 * static GTFS       daily (static_gtfs.py)
 
-Trimming TripUpdates uses the most recent VehiclePositions trip assignments if
-they're recent enough; it never waits for them.
+Picking each bus's current trip from TripUpdates uses the most recent
+VehiclePositions trip assignments if they're recent enough; it never waits for
+them.
 
-Trimming lives in feeds.py and storage in db.py. Set STORE_VEHICLE_POSITIONS=0
-to skip VehiclePositions.
+Building documents lives in feeds.py and storage (with the schema) in db.py.
+Set STORE_VEHICLE_POSITIONS=0 to skip VehiclePositions.
 
 Run:  python collector/poller.py
 """
@@ -46,13 +47,15 @@ VEHICLE_POSITIONS_URL = os.getenv(
 )
 STORE_VEHICLE_POSITIONS = os.getenv("STORE_VEHICLE_POSITIONS", "1") == "1"
 
-# Default interval for both realtime feeds; each can be overridden.
+# TripUpdates' default interval (POLL_INTERVAL_S is its older name).
 POLL_INTERVAL_S = int(os.getenv("POLL_INTERVAL_S", "60"))
 TRIP_UPDATES_POLL_INTERVAL_S = int(
     os.getenv("TRIP_UPDATES_POLL_INTERVAL_S", str(POLL_INTERVAL_S))
 )
+# VehiclePositions is ~12 KB and LTC publishes it every 30 s; polling it that
+# often gives denser tracks for working out when buses reached each stop.
 VEHICLE_POSITIONS_POLL_INTERVAL_S = int(
-    os.getenv("VEHICLE_POSITIONS_POLL_INTERVAL_S", str(POLL_INTERVAL_S))
+    os.getenv("VEHICLE_POSITIONS_POLL_INTERVAL_S", "30")
 )
 # TripUpdates ignores VehiclePositions trip assignments older than this
 # (e.g. while that feed is failing) and picks trips from its own data.
@@ -109,14 +112,13 @@ class FeedPoller:
 
     name: str
     url: str
-    field: str  # document field the feed is stored under
 
     def __init__(self, collection: Collection, latest_vehicle_trips: LatestVehicleTrips):
         self.collection = collection
         self.latest_vehicle_trips = latest_vehicle_trips
         self.session = requests.Session()
         self.etag: str | None = None
-        self.last_stored_time: datetime | None = db.latest_ts(collection)
+        self.last_stored_time: datetime | None = db.latest_feed_time(collection)
 
     def _get(self) -> requests.Response:
         headers = {"If-None-Match": self.etag} if self.etag else {}
@@ -125,8 +127,8 @@ class FeedPoller:
             response.raise_for_status()
         return response
 
-    def _trim(self, raw: bytes) -> tuple[gtfs.FeedMessage, int]:
-        """Return (trimmed feed, vehicle count)."""
+    def _documents(self, feed: gtfs.FeedMessage) -> list[dict]:
+        """One document per vehicle (see feeds.py)."""
         raise NotImplementedError
 
     def _on_unchanged(self) -> None:
@@ -145,8 +147,9 @@ class FeedPoller:
         # failed insert (e.g. Mongo restarting) is retried next poll, not 304'd.
         etag = response.headers.get("ETag")
 
-        feed, vehicle_count = self._trim(response.content)
-        feed_time = datetime.fromtimestamp(feed.header.timestamp, tz=timezone.utc)
+        feed = feeds.parse_feed(response.content)
+        feed_time = feeds.feed_time(feed)
+        documents = self._documents(feed)
         if self._is_stored(feed_time):
             self.etag = etag
             log.info(
@@ -154,37 +157,34 @@ class FeedPoller:
             )
             return
 
-        snapshot = db.make_snapshot(feed_time, vehicle_count, self.field, feed)
-        if not db.insert_snapshot(self.collection, snapshot):
-            log.info("%s snapshot %s already stored", self.name, feed_time.isoformat())
+        static_gtfs.add_static_trip_info(self.collection.database, documents)
+        inserted = db.insert_documents(self.collection, documents)
         self.etag = etag
         self.last_stored_time = feed_time
         log.info(
-            "stored %s %s: %d vehicles, %d B (raw %d B)",
-            self.name, feed_time.isoformat(), vehicle_count,
-            len(snapshot[self.field]), len(response.content),
+            "stored %s %s: %d vehicles%s (raw feed %d B)",
+            self.name, feed_time.isoformat(), len(documents),
+            "" if inserted == len(documents) else f", {inserted} new",
+            len(response.content),
         )
 
 
 class TripUpdatesPoller(FeedPoller):
     name = "TripUpdates"
     url = TRIP_UPDATES_URL
-    field = "tu"
 
-    def _trim(self, raw: bytes) -> tuple[gtfs.FeedMessage, int]:
-        return feeds.trim_trip_updates(raw, self.latest_vehicle_trips.get())
+    def _documents(self, feed: gtfs.FeedMessage) -> list[dict]:
+        return feeds.trip_update_documents(feed, self.latest_vehicle_trips.get())
 
 
 class VehiclePositionsPoller(FeedPoller):
     name = "VehiclePositions"
     url = VEHICLE_POSITIONS_URL
-    field = "vp"
 
-    def _trim(self, raw: bytes) -> tuple[gtfs.FeedMessage, int]:
-        vehicle_positions = feeds.trim_vehicle_positions(raw)
+    def _documents(self, feed: gtfs.FeedMessage) -> list[dict]:
         # Shared before storing, so TripUpdates gets it even if Mongo is down.
-        self.latest_vehicle_trips.set(feeds.vehicle_trips(vehicle_positions))
-        return vehicle_positions, len(vehicle_positions.entity)
+        self.latest_vehicle_trips.set(feeds.vehicle_trips(feed))
+        return feeds.vehicle_position_documents(feed)
 
     def _on_unchanged(self) -> None:
         self.latest_vehicle_trips.confirm()
@@ -374,7 +374,7 @@ def main() -> None:
                 realtime_retry_delay(VEHICLE_POSITIONS_POLL_INTERVAL_S),
                 shutdown,
             ))
-            storage.append((vehicle_positions_poller.collection, VEHICLE_POSITIONS_POLL_INTERVAL_S))
+            storage.append(vehicle_positions_poller.collection)
         jobs.append(Job(
             "trip-updates",
             TRIP_UPDATES_POLL_INTERVAL_S,
@@ -382,7 +382,7 @@ def main() -> None:
             realtime_retry_delay(TRIP_UPDATES_POLL_INTERVAL_S),
             shutdown,
         ))
-        storage.append((trip_updates_poller.collection, TRIP_UPDATES_POLL_INTERVAL_S))
+        storage.append(trip_updates_poller.collection)
         static_gtfs_session = requests.Session()
         jobs.append(Job(
             "static-gtfs",

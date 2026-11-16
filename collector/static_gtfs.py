@@ -400,6 +400,34 @@ def resolve_trips(
     return found
 
 
+def add_static_trip_info(database: Database, documents: list[dict]) -> None:
+    """Fill in realtime documents' directionId, shapeId and gtfsVersion.
+
+    LTC's realtime feeds only have direction_id for about a third of trips, so
+    the static GTFS wins; the realtime values are kept when the trip isn't
+    found there (e.g. before the first static import). gtfsVersion is None for
+    those.
+    """
+    trip_ids_by_date: dict[str, set[str]] = {}
+    for document in documents:
+        if document["startDate"] and document["tripId"]:
+            trip_ids_by_date.setdefault(document["startDate"], set()).add(document["tripId"])
+    static_trips = {
+        (service_date, trip_id): trip
+        for service_date, trip_ids in trip_ids_by_date.items()
+        for trip_id, trip in resolve_trips(database, service_date, trip_ids).items()
+    }
+    for document in documents:
+        trip = static_trips.get((document["startDate"], document["tripId"]))
+        document["gtfsVersion"] = trip["version"] if trip else None
+        if trip is None:
+            document.setdefault("shapeId", None)
+            continue
+        if trip.get("direction_id") is not None:
+            document["directionId"] = trip["direction_id"]
+        document["shapeId"] = trip.get("shape_id") or document.get("shapeId")
+
+
 def is_before_first_stop(trip: dict, stop_sequence: int) -> bool:
     """True if a bus whose next stop is stop_sequence hasn't started the trip,
     e.g. it is waiting at the terminal. Such buses aren't bunched."""

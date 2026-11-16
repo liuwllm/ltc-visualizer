@@ -1,19 +1,25 @@
-"""Parse LTC's GTFS-realtime protobufs and trim them down to what we store.
+"""Parse LTC's GTFS-realtime protobufs and turn them into MongoDB documents.
 
-What is kept, and why:
+Each feed version becomes one document per vehicle. The fields we query are
+plain BSON (see db.py for the schema), and the vehicle's untrimmed protobuf
+message is kept alongside as bytes (`rawTripUpdate` / `rawVehiclePosition`)
+in case a field we don't break out yet is needed later.
 
-* TripUpdates -- the raw feed is ~3 MB/poll: ~1,300 trips, most of them with no
-  bus assigned yet, each carrying predictions for every remaining stop. We keep
-  only trips that have a vehicle, collapse to the one *current* trip per
-  vehicle (a bus often has its next trip assigned too), and keep only the
-  *next* stop's arrival delay/time. Downstream stops are just extrapolations
-  of that same delay. That is enough for schedule deviation, on-time/early/
-  late percentages and active-vehicle counts.
-* VehiclePositions -- TripUpdates has no location or speed, so average speed
-  and distance-based bunching need this feed. It is tiny (~15 KB raw).
+* TripUpdates -- the raw feed is ~3.8 MB/poll: ~1,500 trips, most with no bus
+  assigned yet. A bus usually has two trips: the one it is on and its next
+  one, which hasn't started and only holds predictions. We keep only the
+  current trip per bus, but keep every one of its stop_time_updates: LTC lists
+  the stops still ahead and usually drops passed ones, and stops are ~50 s
+  apart, so a bus often passes several between polls. Stop-by-stop history
+  has to be rebuilt across polls from these lists.
+* VehiclePositions -- TripUpdates has no location or speed. Every vehicle with
+  a valid position is kept.
 """
 
 from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
 
 from google.transit import gtfs_realtime_pb2 as gtfs
 
@@ -34,12 +40,30 @@ def parse_feed(raw: bytes) -> gtfs.FeedMessage:
     return feed
 
 
-def _empty_feed_like(source: gtfs.FeedMessage) -> gtfs.FeedMessage:
-    """A new feed with the same header and no entities."""
-    feed = gtfs.FeedMessage()
-    feed.header.gtfs_realtime_version = source.header.gtfs_realtime_version
-    feed.header.timestamp = source.header.timestamp
-    return feed
+def feed_time(feed: gtfs.FeedMessage) -> datetime:
+    """The feed header timestamp as an aware UTC datetime."""
+    return _utc(feed.header.timestamp)
+
+
+def _utc(seconds: int) -> datetime:
+    return datetime.fromtimestamp(seconds, tz=timezone.utc)
+
+
+def _optional(message, field: str):
+    """The field's value, or None if it isn't set (instead of the proto default)."""
+    return getattr(message, field) if message.HasField(field) else None
+
+
+def _optional_time(message, field: str) -> datetime | None:
+    return _utc(getattr(message, field)) if message.HasField(field) else None
+
+
+def route_number(route_id: str) -> str:
+    """Route id without zero padding: LTC sends "02", people say "2".
+
+    Matches normRoute in backend/metrics.js.
+    """
+    return re.sub(r"^0+(?=.)", "", route_id)
 
 
 def _stop_event(
@@ -126,101 +150,142 @@ def select_current_trips(
     }
 
 
-def _copy_trimmed_trip_update(
-    target: gtfs.TripUpdate,
-    vehicle_id: str,
-    source: gtfs.TripUpdate,
-    next_stop: gtfs.TripUpdate.StopTimeUpdate,
-) -> None:
-    source_trip = source.trip
-    target.trip.trip_id = source_trip.trip_id
-    target.trip.route_id = source_trip.route_id
-    target.trip.start_date = source_trip.start_date
-    target.trip.start_time = source_trip.start_time
-    if source_trip.HasField("direction_id"):
-        target.trip.direction_id = source_trip.direction_id
-    if source_trip.schedule_relationship:
-        target.trip.schedule_relationship = source_trip.schedule_relationship
-    target.vehicle.id = vehicle_id
-    if source.timestamp:
-        target.timestamp = source.timestamp
+def _event_doc(event: gtfs.TripUpdate.StopTimeEvent) -> dict:
+    """A stop's arrival or departure.
 
-    # Next stop only, with both arrival and departure: at timing points a bus
-    # can arrive late but leave on time, and on-time is usually measured on
-    # departure. Scheduled time = time - delay, so it isn't stored.
-    # LTC sometimes omits delay; leave it unset rather than store 0, so readers
-    # can tell "unknown" apart from "on time" (check HasField("delay")).
-    target_stop = target.stop_time_update.add()
-    target_stop.stop_sequence = next_stop.stop_sequence
-    target_stop.stop_id = next_stop.stop_id
-    for event_name in ("arrival", "departure"):
-        if not next_stop.HasField(event_name):
-            continue
-        source_event = getattr(next_stop, event_name)
-        target_event = getattr(target_stop, event_name)
-        if source_event.HasField("delay"):
-            target_event.delay = source_event.delay
-        if source_event.HasField("time"):
-            target_event.time = source_event.time
+    LTC omits `delay` for ~12% of stops but sends `scheduled_time` for nearly
+    all, and time - scheduled_time always equals delay when both are present,
+    so delaySeconds falls back to that. None means unknown, never 0.
+    """
+    time = _optional(event, "time")
+    scheduled_time = _optional(event, "scheduled_time")
+    delay = _optional(event, "delay")
+    if delay is None and time is not None and scheduled_time is not None:
+        delay = time - scheduled_time
+    return {
+        "time": _utc(time) if time is not None else None,
+        "scheduledTime": _utc(scheduled_time) if scheduled_time is not None else None,
+        "delaySeconds": delay,
+    }
 
 
-def trim_trip_updates(
-    raw: bytes, vehicle_trips: VehicleTrips | None = None
-) -> tuple[gtfs.FeedMessage, int]:
-    """Return (trimmed feed, active vehicle count). See select_current_trips."""
-    feed = parse_feed(raw)
-    current_trips = select_current_trips(feed, vehicle_trips)
+def _stop_doc(stop_update: gtfs.TripUpdate.StopTimeUpdate) -> dict:
+    return {
+        "stopSequence": _optional(stop_update, "stop_sequence"),
+        "stopId": stop_update.stop_id or None,
+        "scheduleRelationship": gtfs.TripUpdate.StopTimeUpdate.ScheduleRelationship.Name(
+            stop_update.schedule_relationship
+        ),
+        "arrival": _event_doc(stop_update.arrival) if stop_update.HasField("arrival") else None,
+        "departure": (
+            _event_doc(stop_update.departure) if stop_update.HasField("departure") else None
+        ),
+    }
 
-    trimmed = _empty_feed_like(feed)
-    for vehicle_id, (trip_update, next_stop) in current_trips.items():
-        entity = trimmed.entity.add()
-        entity.id = ""  # required by the proto; the vehicle id carries identity
-        _copy_trimmed_trip_update(entity.trip_update, vehicle_id, trip_update, next_stop)
-    return trimmed, len(current_trips)
+
+def _stop_delay(stop: dict) -> int | None:
+    """Departure delay, else arrival delay: at timing points a bus can arrive
+    late but leave on time, and on-time is measured on departure."""
+    for event in (stop["departure"], stop["arrival"]):
+        if event is not None and event["delaySeconds"] is not None:
+            return event["delaySeconds"]
+    return None
+
+
+def trip_update_documents(
+    feed: gtfs.FeedMessage, vehicle_trips: VehicleTrips | None = None
+) -> list[dict]:
+    """One document per bus: its current trip (see select_current_trips)."""
+    received = feed_time(feed)
+    documents = []
+    for vehicle_id, (trip_update, next_stop) in select_current_trips(
+        feed, vehicle_trips
+    ).items():
+        trip = trip_update.trip
+        next_stop_doc = _stop_doc(next_stop)
+        documents.append({
+            "feedTimestamp": received,
+            "updateTimestamp": _optional_time(trip_update, "timestamp"),
+            "vehicleId": vehicle_id,
+            "vehicleLabel": trip_update.vehicle.label or None,
+            "tripId": trip.trip_id or None,
+            "routeId": trip.route_id or None,
+            "routeNumber": route_number(trip.route_id) if trip.route_id else None,
+            "startDate": trip.start_date or None,
+            "startTime": trip.start_time or None,
+            "directionId": _optional(trip, "direction_id"),
+            "shapeId": trip_update.trip_properties.shape_id or None,
+            "headsign": trip_update.trip_properties.trip_headsign or None,
+            "nextStop": next_stop_doc,
+            "delaySeconds": _stop_delay(next_stop_doc),
+            "stopTimeUpdates": [_stop_doc(stop) for stop in trip_update.stop_time_update],
+            "rawTripUpdate": trip_update.SerializeToString(),
+        })
+    return documents
 
 
 # --------------------------------------------------------------------------- #
 # VehiclePositions
 # --------------------------------------------------------------------------- #
 
-def _copy_trimmed_vehicle_position(
-    target: gtfs.VehiclePosition, source: gtfs.VehiclePosition
-) -> None:
-    target.vehicle.id = source.vehicle.id
-    if source.HasField("trip"):
-        target.trip.trip_id = source.trip.trip_id
-        target.trip.route_id = source.trip.route_id
-        if source.trip.HasField("direction_id"):
-            target.trip.direction_id = source.trip.direction_id
-    target.position.latitude = source.position.latitude
-    target.position.longitude = source.position.longitude
-    if source.position.HasField("bearing"):
-        target.position.bearing = source.position.bearing
-    if source.position.HasField("speed"):
-        target.position.speed = source.position.speed
-    if source.HasField("current_stop_sequence"):
-        target.current_stop_sequence = source.current_stop_sequence
-    if source.HasField("current_status"):
-        target.current_status = source.current_status
-    if source.timestamp:
-        target.timestamp = source.timestamp
+def _has_valid_position(vehicle: gtfs.VehiclePosition) -> bool:
+    if not vehicle.HasField("position"):
+        return False
+    position = vehicle.position
+    return -90 <= position.latitude <= 90 and -180 <= position.longitude <= 180
 
 
-def trim_vehicle_positions(raw: bytes) -> gtfs.FeedMessage:
-    """Keep only vehicles with a position, and only the fields we use."""
-    feed = parse_feed(raw)
-    trimmed = _empty_feed_like(feed)
+def vehicle_position_documents(feed: gtfs.FeedMessage) -> list[dict]:
+    """One document per vehicle with a valid position."""
+    received = feed_time(feed)
+    documents = []
     for entity in feed.entity:
-        if not entity.HasField("vehicle") or not entity.vehicle.HasField("position"):
+        vehicle = entity.vehicle
+        if (
+            not entity.HasField("vehicle")
+            or not vehicle.vehicle.id
+            or not _has_valid_position(vehicle)
+        ):
             continue
-        trimmed_entity = trimmed.entity.add()
-        trimmed_entity.id = ""
-        _copy_trimmed_vehicle_position(trimmed_entity.vehicle, entity.vehicle)
-    return trimmed
+        trip = vehicle.trip
+        position = vehicle.position
+        documents.append({
+            "feedTimestamp": received,
+            "positionTimestamp": _optional_time(vehicle, "timestamp"),
+            "vehicleId": vehicle.vehicle.id,
+            "vehicleLabel": vehicle.vehicle.label or None,
+            "tripId": trip.trip_id or None,
+            "routeId": trip.route_id or None,
+            "routeNumber": route_number(trip.route_id) if trip.route_id else None,
+            "startDate": trip.start_date or None,
+            "directionId": _optional(trip, "direction_id"),
+            "location": {
+                "type": "Point",
+                "coordinates": [position.longitude, position.latitude],
+            },
+            "bearing": _optional(position, "bearing"),
+            # LTC reports whole mph (steps of 0.447 m/s) for ~half the buses.
+            "speedMetersPerSecond": _optional(position, "speed"),
+            "currentStopSequence": _optional(vehicle, "current_stop_sequence"),
+            "currentStopId": vehicle.stop_id or None,
+            "currentStatus": (
+                gtfs.VehiclePosition.VehicleStopStatus.Name(vehicle.current_status)
+                if vehicle.HasField("current_status")
+                else None
+            ),
+            "occupancyStatus": (
+                gtfs.VehiclePosition.OccupancyStatus.Name(vehicle.occupancy_status)
+                if vehicle.HasField("occupancy_status")
+                else None
+            ),
+            "occupancyPercentage": _optional(vehicle, "occupancy_percentage"),
+            "rawVehiclePosition": vehicle.SerializeToString(),
+        })
+    return documents
 
 
-def vehicle_trips(vehicle_positions: gtfs.FeedMessage) -> VehicleTrips:
-    """Map vehicle id -> (trip id, current stop sequence) for trim_trip_updates.
+def vehicle_trips(feed: gtfs.FeedMessage) -> VehicleTrips:
+    """Map vehicle id -> (trip id, current stop sequence) for select_current_trips.
 
     The stop sequence is only used when LTC also sends current_status: without
     it (most vehicles), current_stop_sequence is often several stops ahead of
@@ -234,5 +299,6 @@ def vehicle_trips(vehicle_positions: gtfs.FeedMessage) -> VehicleTrips:
             and entity.vehicle.HasField("current_status")
             else None,
         )
-        for entity in vehicle_positions.entity
+        for entity in feed.entity
+        if entity.HasField("vehicle") and entity.vehicle.vehicle.id
     }

@@ -17,53 +17,65 @@ docker compose down             # stop (Mongo data is kept in the volume)
 
 ## What gets stored
 
-Each realtime feed has its own collection, with one document per new version
-of the feed:
+Each realtime feed has its own collection, with **one document per vehicle
+per feed version**. Fields used for queries are plain BSON with descriptive
+names, and each document also keeps that vehicle's **untrimmed protobuf
+message** in case a field that isn't broken out yet is needed later.
+`collector/db.py` documents the full schema.
 
-| collection | field | type | notes |
-|------------|-------|------|-------|
-| both | `ts` | Date | that feed's timestamp; unique index **with TTL** |
-| `ltc.snapshots` | `n` | int | vehicles assigned to a trip (see notes below) |
-| | `tu` | Binary | trimmed TripUpdates protobuf: current trip per vehicle, next stop's arrival and departure delay/time only |
-| `ltc.vehicle_positions` | `n` | int | vehicles with a position |
-| | `vp` | Binary | trimmed VehiclePositions protobuf: lat/lon/bearing/speed per vehicle |
+| collection | one document per | key fields | raw protobuf |
+|------------|------------------|------------|--------------|
+| `ltc.trip_updates` | bus, for the trip it's on | `feedTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `startDate`, `directionId`, `shapeId`, `nextStop`, `delaySeconds`, `stopTimeUpdates` (every stop LTC listed) | `rawTripUpdate` (`TripUpdate`) |
+| `ltc.vehicle_observations` | vehicle with a position | `feedTimestamp`, `positionTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `location` (GeoJSON point), `bearing`, `speedMetersPerSecond`, `currentStopSequence`/`currentStopId`/`currentStatus`, occupancy | `rawVehiclePosition` (`VehiclePosition`) |
 
-Snapshots stored before the feeds were polled separately have both `tu` and
-`vp` in `ltc.snapshots`. Decode any of them with `db.decode_snapshot(snapshot)`
-(in `collector/`), which returns `(trip_updates, vehicle_positions)` with
-`None` for a feed the document doesn't hold. To line up positions with trip
-updates, match on the nearest `ts`.
+Both have a TTL index on `feedTimestamp`, a unique index on
+`{vehicleId, feedTimestamp}` (a feed version is never stored twice), and
+indexes on `{routeNumber, feedTimestamp}` and `{startDate, tripId,
+feedTimestamp}`. Unknown values are `null`, never 0.
 
-Notes for building metrics from `tu`:
+Notes for building metrics:
 
-- **Missing delays are left unset, not stored as 0.** LTC omits the delay for
-  some next stops (~9% of vehicles in a sample), so check
-  `HasField("delay")` before using it and treat the rest as unknown. Reading
-  `.delay` directly returns 0 for those. Snapshots stored before this fix
-  have them as 0 and can't be told apart.
-- **Use the departure delay for on-time %.** At timing points a bus can
-  arrive late but leave on schedule (e.g. +452 s arrival vs +92 s departure),
-  so arrival delay overstates lateness. Snapshots stored before this change
-  have only the arrival.
-- **`tu` / `n` include buses waiting to start a trip** (e.g. at a terminal
-  between trips), not just buses mid-route: ~13% in a sample. Exclude them for
-  bunching with `static_gtfs.is_before_first_stop(trip, stop_sequence)`.
-- **Direction and route shape come from the static GTFS** (below): LTC's
-  realtime feed only has `direction_id` for about a third of trips.
-- **The stored next stop comes from TripUpdates' own predictions**, not
-  VehiclePositions' `current_stop_sequence`, which LTC often reports several
-  stops ahead of the bus (sometimes past the trip's last stop) when it doesn't
-  also send `current_status`. Snapshots stored before this fix put ~30% of
-  buses at a stop minutes ahead of them (a median of 500 m from the stored
-  stop instead of ~180 m in a sample).
+- **Delays.** `delaySeconds` is LTC's `delay`, or `time - scheduledTime` when
+  LTC omits it (~12% of stops; the two always agree when both are present).
+  The top-level `delaySeconds` is the next stop's **departure** delay, else
+  arrival: at timing points a bus can arrive late but leave on schedule.
+- **`stopTimeUpdates` lists the stops still ahead, not the trip so far.** LTC
+  usually drops stops once they're passed, and stops are ~50 s apart, so a bus
+  often passes several between polls. Work out when buses reached each stop
+  across polls (e.g. positions projected onto the shape), not from one
+  document.
+- **Only each bus's current trip is kept.** A bus usually also has its next
+  trip in the feed; that trip hasn't started and only holds predictions.
+- **Direction and shape come from the static GTFS** (`gtfsVersion` says which
+  version matched): LTC's realtime feed only has `direction_id` for about a
+  third of trips. Until a static version covering the trip's `startDate` is
+  imported, the realtime values are kept and `gtfsVersion` is `null`.
+- **`trip_updates` includes buses waiting to start a trip** (e.g. at a
+  terminal), not just buses mid-route. Exclude them for bunching with
+  `static_gtfs.is_before_first_stop(trip, nextStop.stopSequence)`.
+- **`speedMetersPerSecond` is coarse**: LTC sends whole mph, for about half
+  the vehicles. Speeds from consecutive positions are more accurate.
+- **The next stop comes from TripUpdates' own predictions**, not
+  VehiclePositions' `currentStopSequence`, which LTC often reports several
+  stops ahead of the bus when it doesn't also send `currentStatus`.
 
-A raw TripUpdates response is ~3.1 MB. After trimming, a poll is ~27 KB
-(~17 KB TU + ~10 KB VP) before Mongo's zstd compression, or roughly **1 GB per
-month** at the default intervals. VehiclePositions is also polled because TripUpdates has no
-location or speed, which you need for average speed and bunching. Set
-`STORE_VEHICLE_POSITIONS=0` to skip it.
+**Storage:** a midday sample gives ~8 KB of BSON per `trip_updates` document
+(mostly `stopTimeUpdates`) and ~0.5 KB per `vehicle_observations` document,
+before Mongo's zstd compression (~5x). Projected over 35 days with midday
+numbers of buses all day, that's roughly **11 GB for `trip_updates` and
+1.4 GB for `vehicle_observations`**, plus indexes; fewer buses run at night,
+so expect less. The poller logs the measured projection every hour.
+
+**Older data:** the earlier format (one document per feed version, trimmed
+protobuf in `tu` / `vp`, in `ltc.snapshots` and `ltc.vehicle_positions`) is
+no longer written. Those collections expire through their own TTL index;
+decode them with `db.decode_snapshot(snapshot)`.
 
 ## Backend metrics
+
+**The backend still reads the older `snapshots` / `vehicle_positions`
+collections**, which the poller no longer writes; it needs moving to
+`trip_updates` / `vehicle_observations`.
 
 `GET /metrics/<metric>` covers all routes; `GET /metrics/<metric>/<route>`
 covers one route (`2` and `02` both match). By default the metrics come from
@@ -136,10 +148,10 @@ Lookups (each takes the Mongo `Database`):
 |-----|---------|
 | `MONGO_URI` | `mongodb://mongo:27017` (set in `docker-compose.yml`) |
 | `MONGO_DB` | `ltc` |
-| `TRIP_UPDATES_COLLECTION` | `snapshots` (`MONGO_COLLECTION` still works as the old name) |
-| `VEHICLE_POSITIONS_COLLECTION` | `vehicle_positions` |
-| `POLL_INTERVAL_S` | `60`, the default for both realtime feeds |
-| `TRIP_UPDATES_POLL_INTERVAL_S` / `VEHICLE_POSITIONS_POLL_INTERVAL_S` | `POLL_INTERVAL_S` |
+| `TRIP_UPDATES_COLLECTION` | `trip_updates` |
+| `VEHICLE_POSITIONS_COLLECTION` | `vehicle_observations` |
+| `TRIP_UPDATES_POLL_INTERVAL_S` | `POLL_INTERVAL_S`, which defaults to `60` |
+| `VEHICLE_POSITIONS_POLL_INTERVAL_S` | `30` (LTC publishes every 30 s; denser tracks for stop arrival times) |
 | `RETENTION_DAYS` | `35`. **TODO:** raise once real storage numbers are in; restarting the poller updates the TTL in place |
 | `STORAGE_BUDGET_GB` | `12`, used only for the hourly storage projection in the logs |
 | `STORE_VEHICLE_POSITIONS` | `1` |
