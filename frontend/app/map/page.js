@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { connection } from "next/server";
 import { DELAY_COLOURS, NO_DATA_COLOUR, delayDomain, formatDelay } from "./colours";
-import RouteMap from "./RouteMap";
+import MapExplorer from "./MapExplorer";
 
 const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:3000";
 
@@ -79,10 +79,9 @@ async function MapView({ searchParams }) {
           </Link>
         ))}
       </div>
-      <div className="map-wrap">
-        <RouteMap routes={routes ?? { type: "FeatureCollection", features: [] }} />
+      <MapExplorer routes={routes ?? { type: "FeatureCollection", features: [] }}>
         <Legend domain={routes && delayDomain(routes.features)} />
-      </div>
+      </MapExplorer>
     </>
   );
 }

@@ -31,3 +31,21 @@ export function formatDelay(seconds) {
   const abs = Math.abs(seconds);
   return abs < 60 ? `${abs} s ${direction}` : `${(abs / 60).toFixed(1)} min ${direction}`;
 }
+
+// The line colour for one delay, matching the map's linear interpolation.
+export function delayColour(seconds, domain) {
+  if (seconds == null || !domain) return NO_DATA_COLOUR;
+  const stops = colourStops(domain);
+  for (let i = 0; i < stops.length - 2; i += 2) {
+    const [low, lowColour, high, highColour] = stops.slice(i, i + 4);
+    if (seconds <= high || i === stops.length - 4) {
+      const f = Math.min(Math.max((seconds - low) / (high - low || 1), 0), 1);
+      const channel = (hex, k) => parseInt(hex.slice(1 + 2 * k, 3 + 2 * k), 16);
+      return `#${[0, 1, 2]
+        .map((k) => Math.round(channel(lowColour, k) + f * (channel(highColour, k) - channel(lowColour, k))))
+        .map((v) => v.toString(16).padStart(2, "0"))
+        .join("")}`;
+    }
+  }
+  return stops[1];
+}

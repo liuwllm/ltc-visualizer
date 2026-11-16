@@ -211,10 +211,17 @@ a {
   font-size: 14px;
 }
 
-.map-wrap {
-  position: relative;
+.map-layout {
+  display: grid;
+  grid-template-columns: 260px 1fr;
+  gap: 16px;
   height: calc(100vh - 150px);
   min-height: 420px;
+}
+
+.map-wrap {
+  position: relative;
+  height: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
@@ -271,6 +278,143 @@ a {
   border-top: 3px dashed;
 }
 
+/* Route list beside the map */
+.route-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.route-list-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 14px 8px;
+}
+
+.route-list-head h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin-right: auto;
+}
+
+.route-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.route-clear:hover {
+  border-color: var(--primary);
+}
+
+.route-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+}
+
+.route-search:focus-within {
+  border-color: var(--primary);
+}
+
+.route-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.route-list ul {
+  flex: 1;
+  overflow-y: auto;
+  list-style: none;
+  padding: 0 6px 8px;
+}
+
+.route-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px;
+  border: none;
+  border-left: 3px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.route-item:hover,
+.route-item.hovered {
+  background: var(--bg);
+}
+
+.route-item[aria-pressed="true"] {
+  background: var(--primary-tint);
+  border-left-color: var(--secondary);
+}
+
+.route-swatch {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+.route-number {
+  min-width: 30px;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.route-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.route-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.route-delay {
+  color: var(--muted);
+}
+
+.route-empty {
+  padding: 8px;
+  font-size: 13px;
+}
+
 .route-popup {
   font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color: var(--text);
@@ -309,6 +453,12 @@ a {
 
   .main {
     padding: 20px 16px;
+  }
+
+  .map-layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: 220px 1fr;
+    height: auto;
   }
 
   .map-wrap {

@@ -9,8 +9,11 @@ const STYLE_URL = "https://tiles.openfreemap.org/styles/positron";
 const LONDON = [-81.2453, 42.9849];
 // Served by app/maplibre-gl-worker.mjs/route.js.
 const WORKER_URL = "/maplibre-gl-worker.mjs";
+const FADED_OPACITY = 0.15; // unselected routes while some are selected
 
 const hasDelay = ["!=", ["get", "avgDelaySec"], null];
+const isRoute = (route) => ["==", ["get", "route"], route ?? ""];
+const inRoutes = (routes) => ["in", ["get", "route"], ["literal", routes]];
 // Least delayed route on the map lightest, most delayed darkest.
 const lineColour = (routes) => {
   const domain = delayDomain(routes.features);
@@ -20,6 +23,7 @@ const lineColour = (routes) => {
 };
 const COLOURED_LAYERS = {
   "routes-line": "line-color",
+  "routes-selected": "line-color",
   "routes-hover": "line-color",
   "routes-label": "text-color",
 };
@@ -52,6 +56,36 @@ function setColours(map, routes) {
   }
 }
 
+// Selected routes drawn thick and labelled on top; the rest faded.
+function setSelection(map, selected) {
+  const any = selected.length > 0;
+  const opacity = any ? ["case", inRoutes(selected), 1, FADED_OPACITY] : 1;
+  map.setPaintProperty("routes-casing", "line-opacity", opacity);
+  map.setPaintProperty("routes-line", "line-opacity", opacity);
+  map.setPaintProperty("routes-no-data", "line-opacity", opacity);
+  map.setFilter("routes-selected", any ? inRoutes(selected) : isRoute(null));
+  map.setFilter("routes-selected-casing", any ? inRoutes(selected) : isRoute(null));
+  map.setFilter("routes-label", any ? inRoutes(selected) : null);
+}
+
+// Zoom to fit the given routes.
+function fitRoutes(map, routes, selected) {
+  let [west, south, east, north] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const feature of routes.features) {
+    if (!selected.includes(feature.properties.route)) continue;
+    for (const line of feature.geometry.coordinates) {
+      for (const [lon, lat] of line) {
+        west = Math.min(west, lon);
+        east = Math.max(east, lon);
+        south = Math.min(south, lat);
+        north = Math.max(north, lat);
+      }
+    }
+  }
+  if (west === Infinity) return;
+  map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: 15, duration: 600 });
+}
+
 function addRouteLayers(map, routes) {
   map.addSource("routes", { type: "geojson", data: routes });
   const lineLayout = { "line-cap": "round", "line-join": "round" };
@@ -81,10 +115,26 @@ function addRouteLayers(map, routes) {
     paint: { "line-width": lineWidth(2.5, 6) },
   });
   map.addLayer({
+    id: "routes-selected-casing",
+    type: "line",
+    source: "routes",
+    filter: isRoute(null),
+    layout: lineLayout,
+    paint: { "line-color": "#ffffff", "line-width": lineWidth(7, 13) },
+  });
+  map.addLayer({
+    id: "routes-selected",
+    type: "line",
+    source: "routes",
+    filter: isRoute(null),
+    layout: lineLayout,
+    paint: { "line-width": lineWidth(4, 8) },
+  });
+  map.addLayer({
     id: "routes-hover",
     type: "line",
     source: "routes",
-    filter: ["==", ["get", "route"], ""],
+    filter: isRoute(null),
     layout: lineLayout,
     paint: { "line-width": lineWidth(5, 11) },
   });
@@ -107,10 +157,17 @@ function addRouteLayers(map, routes) {
   setColours(map, routes);
 }
 
-export default function RouteMap({ routes }) {
+// routes: GeoJSON from /map/routes. selected: route numbers to highlight.
+// hovered: route number to emphasise, or null. onHover(route | null) reports
+// the route under the mouse.
+export default function RouteMap({ routes, selected, hovered, onHover }) {
   const container = useRef(null);
   const mapRef = useRef(null);
-  const routesRef = useRef(routes);
+  const latest = useRef({ routes, selected, hovered, onHover });
+
+  useEffect(() => {
+    latest.current = { routes, selected, hovered, onHover };
+  });
 
   // Create the map once; maplibre-gl needs the browser, so load it here.
   useEffect(() => {
@@ -130,13 +187,17 @@ export default function RouteMap({ routes }) {
       const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 8 });
 
       map.on("load", () => {
-        addRouteLayers(map, routesRef.current);
+        const { routes, selected, hovered } = latest.current;
+        addRouteLayers(map, routes);
+        setSelection(map, selected);
+        map.setFilter("routes-hover", isRoute(hovered));
+        if (selected.length) fitRoutes(map, routes, selected);
         mapRef.current = map;
-        for (const layer of ["routes-line", "routes-no-data"]) {
+        for (const layer of ["routes-line", "routes-no-data", "routes-selected"]) {
           map.on("mousemove", layer, (e) => {
             const feature = e.features[0];
             map.getCanvas().style.cursor = "pointer";
-            map.setFilter("routes-hover", ["==", ["get", "route"], feature.properties.route]);
+            latest.current.onHover?.(feature.properties.route);
             // Feature properties come back as strings or numbers; "null" for missing.
             const props = { ...feature.properties };
             props.avgDelaySec = props.avgDelaySec == null || props.avgDelaySec === "null" ? null : Number(props.avgDelaySec);
@@ -144,7 +205,7 @@ export default function RouteMap({ routes }) {
           });
           map.on("mouseleave", layer, () => {
             map.getCanvas().style.cursor = "";
-            map.setFilter("routes-hover", ["==", ["get", "route"], ""]);
+            latest.current.onHover?.(null);
             popup.remove();
           });
         }
@@ -159,13 +220,24 @@ export default function RouteMap({ routes }) {
 
   // New data (e.g. another time range) without recreating the map.
   useEffect(() => {
-    routesRef.current = routes;
     const map = mapRef.current;
     if (map?.getSource("routes")) {
       map.getSource("routes").setData(routes);
       setColours(map, routes);
     }
   }, [routes]);
+
+  // Selection changes: highlight, and zoom to what's selected.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    setSelection(map, selected);
+    if (selected.length) fitRoutes(map, latest.current.routes, selected);
+  }, [selected]);
+
+  useEffect(() => {
+    mapRef.current?.setFilter("routes-hover", isRoute(hovered));
+  }, [hovered]);
 
   return <div ref={container} className="map" />;
 }
