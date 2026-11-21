@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { MdMap, MdShowChart, MdStar } from "react-icons/md";
+import { MdBarChart, MdMap, MdShowChart, MdStar } from "react-icons/md";
 
 const LINKS = [
   { href: "/metrics", label: "Metrics", icon: MdShowChart },
+  { href: "/on-time", label: "On-time", icon: MdBarChart },
   { href: "/map", label: "Map", icon: MdMap },
 ];
 

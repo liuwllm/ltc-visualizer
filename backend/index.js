@@ -1,7 +1,7 @@
 import express from "express";
 import { MongoClient } from "mongodb";
 import { routeMap } from "./map.js";
-import { METRICS, filterRoute, loadSnapshots, routeIds } from "./metrics.js";
+import { METRICS } from "./metrics.js";
 
 const MONGO_URI = process.env.MONGO_URI ?? "mongodb://localhost:27017";
 const MONGO_DB = process.env.MONGO_DB ?? "ltc";
@@ -20,9 +20,9 @@ app.get("/health", async (req, res) => {
   res.json({ ok: true });
 });
 
-// Snapshots for ?from=&to= (the latest one without a range), or null after
-// sending a 404/400.
-async function load(req, res) {
+// {from, to} from ?from=&to= (each optional), or null after sending a
+// 404 (unknown metric) or 400 (bad date).
+function parseQuery(req, res) {
   if (!Object.hasOwn(METRICS, req.params.metric)) {
     res.status(404).json({ error: `unknown metric ${req.params.metric}` });
     return null;
@@ -32,37 +32,23 @@ async function load(req, res) {
     res.status(400).json({ error: "invalid from/to date" });
     return null;
   }
-  return loadSnapshots(db, from, to);
+  return { from, to };
 }
-
-const range = (snapshots) => ({
-  from: snapshots[0]?.ts ?? null,
-  to: snapshots.at(-1)?.ts ?? null,
-  snapshots: snapshots.length,
-});
 
 // GET /metrics/<metric>/routes[?from=ISO&to=ISO]: the metric for every route.
 app.get("/metrics/:metric/routes", async (req, res) => {
-  const snapshots = await load(req, res);
-  if (!snapshots) return;
-  const compute = METRICS[req.params.metric];
-  const routes = await Promise.all(
-    routeIds(snapshots).map(async (route) => ({ route, ...(await compute(filterRoute(snapshots, route), db)) })),
-  );
-  res.json({ metric: req.params.metric, ...range(snapshots), routes });
+  const range = parseQuery(req, res);
+  if (!range) return;
+  const { metric } = req.params;
+  res.json({ metric, ...(await METRICS[metric](db, { ...range, byRoute: true })) });
 });
 
-// GET /metrics/<metric>[/<routeId>][?from=ISO&to=ISO]; latest snapshot without a range.
+// GET /metrics/<metric>[/<routeId>][?from=ISO&to=ISO]; latest poll without a range.
 app.get("/metrics/:metric{/:routeId}", async (req, res) => {
-  const snapshots = await load(req, res);
-  if (!snapshots) return;
+  const range = parseQuery(req, res);
+  if (!range) return;
   const { metric, routeId } = req.params;
-  res.json({
-    metric,
-    route: routeId ?? null,
-    ...range(snapshots),
-    ...(await METRICS[metric](filterRoute(snapshots, routeId), db)),
-  });
+  res.json({ metric, route: routeId ?? null, ...(await METRICS[metric](db, { ...range, route: routeId })) });
 });
 
 // GET /map/routes[?from=ISO&to=ISO]: GeoJSON route lines with each route's

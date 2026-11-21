@@ -2,15 +2,11 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { connection } from "next/server";
 import { DELAY_COLOURS, NO_DATA_COLOUR, delayDomain, formatDelay } from "./colours";
+import { RANGES, pickRange } from "../ranges";
 import MapExplorer from "./MapExplorer";
 
 const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:3000";
 
-const RANGES = [
-  { key: "1h", label: "Last hour", ms: 3600_000 },
-  { key: "3h", label: "3 hours", ms: 3 * 3600_000 },
-  { key: "24h", label: "24 hours", ms: 24 * 3600_000 },
-];
 
 // GeoJSON route lines with average delays, or null if it couldn't be loaded.
 async function getRoutes(from, to) {
@@ -59,7 +55,7 @@ function summary(routes, range) {
 async function MapView({ searchParams }) {
   await connection(); // always render with the latest data
   const query = await searchParams;
-  const range = RANGES.find((r) => r.key === query.range) ?? RANGES[0];
+  const range = pickRange(query.range);
   const to = new Date();
   const routes = await getRoutes(new Date(to - range.ms), to);
 
