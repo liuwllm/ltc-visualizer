@@ -3,7 +3,7 @@
 Realtime snapshots only carry ids (trip_id, stop_id, route_id). Direction,
 shape and each trip's first stop -- needed for bunching -- come from the static
 GTFS, and those ids only mean something within the version that was in effect,
-so every version is kept until no stored snapshot can refer to it.
+so every version is kept (realtime documents are kept indefinitely too).
 
 * A version is identified by a hash of the *contents* of every file in the
   zip, not by feed_version or the HTTP ETag: any changed file is a new version,
@@ -12,9 +12,8 @@ so every version is kept until no stored snapshot can refer to it.
   If-Modified-Since), so an unchanged file isn't downloaded.
 * Each version keeps the original zip (GridFS, so any file can be read with
   read_table) plus lookup collections for trips, shapes, stops and routes.
-* A version is deleted once its end date is more than RETENTION_DAYS ago, i.e.
-  along with the last snapshots that could use it. The version LTC currently
-  serves is always kept.
+* Versions are never deleted, so any stored realtime document can still be
+  matched to the static data that was in effect.
 
 Collections, all keyed by `version` (the content hash). Dates are GTFS
 "YYYYMMDD" strings, which compare correctly as strings.
@@ -42,7 +41,7 @@ import math
 import os
 import zipfile
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import gridfs
 import requests
@@ -224,6 +223,11 @@ def _route_docs(files: dict[str, bytes], version: str) -> Iterator[dict]:
 # Updating
 # --------------------------------------------------------------------------- #
 
+def collection_names() -> list[str]:
+    """Every collection the static GTFS is stored in, GridFS included."""
+    return [VERSIONS, *TABLE_KEYS, f"{FILES_BUCKET}.files", f"{FILES_BUCKET}.chunks"]
+
+
 def ensure_indexes(database: Database) -> None:
     database[VERSIONS].create_index([("start_date", ASCENDING), ("end_date", ASCENDING)])
     database[VERSIONS].create_index([("last_seen_at", DESCENDING)])
@@ -343,30 +347,6 @@ def import_zip(database: Database, content: bytes) -> str:
         }
         _import_version(database, version, content, files, file_hashes, validators)
     return version
-
-
-def delete_expired_versions(database: Database) -> list[str]:
-    """Delete versions no retained snapshot can use; returns their ids.
-
-    A version expires once its end date (or, without one, the last time LTC
-    served it) is more than RETENTION_DAYS ago. The current one is kept.
-    """
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=db.RETENTION_DAYS)).strftime("%Y%m%d")
-    current = latest_version(database)
-    expired = []
-    for version in database[VERSIONS].find({}, projection={"end_date": 1, "last_seen_at": 1}):
-        if current is not None and version["_id"] == current["_id"]:
-            continue
-        end_date = version.get("end_date") or version["last_seen_at"].strftime("%Y%m%d")
-        if end_date < cutoff:
-            expired.append(version["_id"])
-
-    for version in expired:
-        # Version record first, so a half-deleted version is never looked up.
-        database[VERSIONS].delete_one({"_id": version})
-        _delete_version_data(database, version)
-        log.info("Deleted expired static GTFS version %s", version[:12])
-    return expired
 
 
 # --------------------------------------------------------------------------- #

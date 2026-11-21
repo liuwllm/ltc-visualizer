@@ -7,8 +7,11 @@ The old poller stored one document per feed version, with trimmed protobufs:
 
 This writes the same data to the trip updates / vehicle positions collections
 in the current format (see db.py), with `migratedFrom` set to the old
-collection's name. The old collections are left alone and expire through
-their own TTL index.
+collection's name. Opening the new collections drops their TTL index (see
+db.ensure_collection), so converted documents are kept indefinitely, however
+old they are. Any TTL index on the static GTFS collections is dropped too, so
+the static data those documents refer to is kept. The old collections are
+left alone and expire through their own TTL index.
 
 What old data can't provide:
 
@@ -167,6 +170,9 @@ def main() -> None:
     try:
         database = client[db.MONGO_DB]
         targets = None if args.dry_run else db.open_collections(client)
+        if not args.dry_run:
+            for name in static_gtfs.collection_names():
+                db.drop_ttl_indexes(database[name])
         for source in LEGACY_COLLECTIONS:
             if source in (db.TRIP_UPDATES_COLLECTION, db.VEHICLE_POSITIONS_COLLECTION):
                 raise SystemExit(f"{source} is configured as a new collection; not converting it")

@@ -230,9 +230,8 @@ def realtime_retry_delay(poll_interval_s: int) -> Callable[[int, Exception], flo
 
 
 def update_static_gtfs(database: Database, session: requests.Session) -> None:
-    """Import a new static GTFS version if there is one and expire old ones."""
+    """Import a new static GTFS version if there is one (old ones are kept)."""
     static_gtfs.check_for_update(database, session)
-    static_gtfs.delete_expired_versions(database)
 
 
 # --------------------------------------------------------------------------- #
@@ -401,10 +400,10 @@ def main() -> None:
 
         log.info(
             "Polling TripUpdates every %ds, VehiclePositions %s, static GTFS daily "
-            "into %s (retention %d days)",
+            "into %s (kept indefinitely)",
             TRIP_UPDATES_POLL_INTERVAL_S,
             f"every {VEHICLE_POSITIONS_POLL_INTERVAL_S}s" if STORE_VEHICLE_POSITIONS else "off",
-            db.MONGO_DB, db.RETENTION_DAYS,
+            db.MONGO_DB,
         )
         for job in jobs:
             job.start()

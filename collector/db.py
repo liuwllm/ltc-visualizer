@@ -9,7 +9,7 @@ null, never a placeholder like 0.
 
     trip updates collection ("trip_updates"), the bus's current trip:
     {
-      feedTimestamp:   Date     # feed header timestamp (TTL)
+      feedTimestamp:   Date     # feed header timestamp
       updateTimestamp: Date     # when LTC last updated this trip's predictions
       vehicleId, vehicleLabel: str
       tripId, routeId, startDate ("YYYYMMDD"), startTime ("HH:MM:SS"): str
@@ -28,7 +28,7 @@ null, never a placeholder like 0.
 
     vehicle positions collection ("vehicle_observations"):
     {
-      feedTimestamp:      Date  # feed header timestamp (TTL)
+      feedTimestamp:      Date  # feed header timestamp
       positionTimestamp:  Date  # when the vehicle reported this position
       vehicleId, vehicleLabel, tripId, routeId, routeNumber, startDate: str
       directionId, shapeId, gtfsVersion  # as above
@@ -47,7 +47,9 @@ that script).
 
 Each collection has a unique {vehicleId, feedTimestamp} index, so a feed
 version is never stored twice for a vehicle (e.g. two pollers, or a retried
-insert that had actually succeeded), plus a TTL index on feedTimestamp.
+insert that had actually succeeded), plus a plain index on feedTimestamp.
+There is no TTL index: documents are kept indefinitely (ensure_collection
+drops the TTL index earlier versions created).
 
 The older per-snapshot collections ("snapshots", "vehicle_positions") are no
 longer written; they keep their own TTL index and expire on their own. Decode
@@ -75,16 +77,12 @@ VEHICLE_POSITIONS_COLLECTION = os.getenv(
     "VEHICLE_POSITIONS_COLLECTION", "vehicle_observations"
 )
 
-# TODO: Tune once real usage is known. The poller logs measured storage and a
-# projection for this retention every hour; raise this if the projection is
-# comfortably under the 10-15 GB budget. Changing it and restarting the poller
-# updates the existing TTL index in place (collMod).
-RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "35"))
+# Nothing in the database expires. Only used for the hourly storage log: how long until this budget is used up.
 STORAGE_BUDGET_GB = float(os.getenv("STORAGE_BUDGET_GB", "12"))
 
 TIME_FIELD = "feedTimestamp"
-TTL_INDEX_NAME = "feedTimestamp_ttl"
-INDEX_CONFLICT_CODES = (85, 86)  # IndexOptionsConflict / IndexKeySpecsConflict
+TIME_INDEX_NAME = "feedTimestamp"
+INDEX_NOT_FOUND_CODE = 27
 DUPLICATE_KEY_CODE = 11000
 
 log = logging.getLogger(__name__)
@@ -98,28 +96,36 @@ def connect(uri: str = MONGO_URI) -> MongoClient:
     return MongoClient(uri, serverSelectionTimeoutMS=10_000)
 
 
-def _ensure_ttl_index(database: Database, collection: Collection) -> None:
-    """Create the TTL index, or update its expiry in place if it changed."""
-    ttl_s = RETENTION_DAYS * 86400
-    try:
-        collection.create_index(
-            [(TIME_FIELD, ASCENDING)], expireAfterSeconds=ttl_s, name=TTL_INDEX_NAME
-        )
-    except OperationFailure as error:
-        if error.code not in INDEX_CONFLICT_CODES:
-            raise
-        database.command(
-            "collMod",
-            collection.name,
-            index={"name": TTL_INDEX_NAME, "expireAfterSeconds": ttl_s},
-        )
-        log.info("Updated %s TTL index to %d days", collection.name, RETENTION_DAYS)
+def drop_ttl_indexes(collection: Collection) -> list[str]:
+    """Drop every TTL index on a collection, so its documents never expire.
+
+    Returns the names of the indexes dropped (earlier versions created
+    "feedTimestamp_ttl" on the observation collections).
+    """
+    dropped = []
+    for name, info in collection.index_information().items():
+        if "expireAfterSeconds" not in info:
+            continue
+        try:
+            collection.drop_index(name)
+        except OperationFailure as error:
+            if error.code != INDEX_NOT_FOUND_CODE:  # e.g. another process dropped it
+                raise
+            continue
+        log.info("Dropped TTL index %s on %s; documents no longer expire", name, collection.name)
+        dropped.append(name)
+    return dropped
 
 
 def ensure_collection(database: Database, name: str) -> Collection:
-    """Return an observations collection, creating its indexes."""
+    """Return an observations collection, creating its indexes.
+
+    Documents are kept indefinitely: there is no TTL index.
+    """
     collection = database[name]
-    _ensure_ttl_index(database, collection)
+    # Must come first: the plain index below has the same key as the TTL one.
+    drop_ttl_indexes(collection)
+    collection.create_index([(TIME_FIELD, ASCENDING)], name=TIME_INDEX_NAME)
     collection.create_index(
         [("vehicleId", ASCENDING), (TIME_FIELD, ASCENDING)],
         unique=True,
@@ -216,36 +222,41 @@ def _stored_days(collection: Collection) -> float:
 
 
 def log_storage(collections: list[Collection]) -> None:
-    """Log storage per collection and the combined projection for retention.
+    """Log storage per collection, its growth rate, and when the budget fills.
 
-    The daily rate is bytes on disk / days of data stored, so it averages over
-    day and night service. It reads low if the poller was down for a while,
-    and it is noisy (and dominated by fixed overhead) in the first hours.
+    Nothing expires, so storage only grows. The daily rate is bytes on disk /
+    days of data stored, so it averages over day and night service. It reads
+    low if the poller was down for a while, and it is noisy (and dominated by
+    fixed overhead) in the first hours.
     """
     bytes_per_day = 0.0
+    total_bytes = 0
     for collection in collections:
         doc_count, bytes_on_disk = storage_stats(collection)
+        total_bytes += bytes_on_disk
         days = _stored_days(collection)
         if not doc_count or days < 1 / 24:
             log.info(
                 "storage %s: %d docs, %.1f MB on disk (under an hour of data; "
-                "no projection yet)",
+                "no growth rate yet)",
                 collection.name, doc_count, bytes_on_disk / 1e6,
             )
             continue
         collection_bytes_per_day = bytes_on_disk / days
         bytes_per_day += collection_bytes_per_day
         log.info(
-            "storage %s: %d docs over %.1f days, %.1f MB on disk (%.2f KB/doc) "
-            "-> ~%.2f GB for %d-day retention",
+            "storage %s: %d docs over %.1f days, %.1f MB on disk (%.2f KB/doc), "
+            "growing ~%.1f MB/day",
             collection.name, doc_count, days, bytes_on_disk / 1e6,
-            bytes_on_disk / doc_count / 1e3,
-            collection_bytes_per_day * RETENTION_DAYS / 1e9, RETENTION_DAYS,
+            bytes_on_disk / doc_count / 1e3, collection_bytes_per_day / 1e6,
         )
     if not bytes_per_day:
         return
+    budget_bytes = STORAGE_BUDGET_GB * 1e9
     log.info(
-        "storage total: %d-day retention -> ~%.2f GB; %.0f GB budget fits ~%.0f days",
-        RETENTION_DAYS, bytes_per_day * RETENTION_DAYS / 1e9,
-        STORAGE_BUDGET_GB, STORAGE_BUDGET_GB * 1e9 / bytes_per_day,
+        "storage total: %.2f GB on disk, growing ~%.1f MB/day; %.0f GB budget "
+        "%s",
+        total_bytes / 1e9, bytes_per_day / 1e6, STORAGE_BUDGET_GB,
+        f"fills in ~{(budget_bytes - total_bytes) / bytes_per_day:.0f} days"
+        if total_bytes < budget_bytes else "is already exceeded",
     )

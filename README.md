@@ -55,7 +55,9 @@ message** in case a field that isn't broken out yet is needed later.
 | `ltc.trip_updates` | bus, for the trip it's on | `feedTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `startDate`, `directionId`, `shapeId`, `nextStop`, `delaySeconds`, `stopTimeUpdates` (every stop LTC listed) | `rawTripUpdate` (`TripUpdate`) |
 | `ltc.vehicle_observations` | vehicle with a position | `feedTimestamp`, `positionTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `location` (GeoJSON point), `bearing`, `speedMetersPerSecond`, `currentStopSequence`/`currentStopId`/`currentStatus`, occupancy | `rawVehiclePosition` (`VehiclePosition`) |
 
-Both have a TTL index on `feedTimestamp`, a unique index on
+Documents are kept indefinitely: there is no TTL index (the poller and the
+migration drop the one earlier versions created). Both collections have an
+index on `feedTimestamp`, a unique index on
 `{vehicleId, feedTimestamp}` (a feed version is never stored twice), and
 indexes on `{routeNumber, feedTimestamp}` and `{startDate, tripId,
 feedTimestamp}`. Unknown values are `null`, never 0.
@@ -91,7 +93,9 @@ Notes for building metrics:
 before Mongo's zstd compression (~5x). Projected over 35 days with midday
 numbers of buses all day, that's roughly **11 GB for `trip_updates` and
 1.4 GB for `vehicle_observations`**, plus indexes; fewer buses run at night,
-so expect less. The poller logs the measured projection every hour.
+so expect less. Nothing expires, so storage keeps growing: the poller logs the
+measured growth rate, and how long until `STORAGE_BUDGET_GB` is used up,
+every hour.
 
 **Older data:** the earlier format (one document per feed version, trimmed
 protobuf in `tu` / `vp`, in `ltc.snapshots` and `ltc.vehicle_positions`) is
@@ -109,25 +113,27 @@ next stop's arrival, no `scheduledTime`, and old placeholder `0` delays become
 
 ## Backend metrics
 
-**The backend still reads the older `snapshots` / `vehicle_positions`
-collections**, which the poller no longer writes; it needs moving to
-`trip_updates` / `vehicle_observations`.
-
 `GET /metrics/<metric>` covers all routes; `GET /metrics/<metric>/<route>`
-covers one route (`2` and `02` both match). By default the metrics come from
-the latest snapshot. Add `?from=<ISO date>&to=<ISO date>` to pool every
-snapshot in that range. Snapshots are decoded in `backend/metrics.js`, since
-Mongo can't aggregate the protobuf fields.
+covers one route (`2` and `02` both match); `GET /metrics/<metric>/routes`
+returns every route. By default the metrics come from the latest poll. Add
+`?from=<ISO date>&to=<ISO date>` to pool every poll in that range.
+
+`backend/metrics.js` reads `trip_updates` (delays) and `vehicle_observations`
+(speed, positions). Speed, deviation and on-time are Mongo aggregations;
+bunching compares positions, so it runs in the backend. Older data shows up
+once converted with `migrate_snapshots.py`. Its missing delays were stored as
+0 and are now treated as unknown, so the same period reads later than it did
+before (e.g. 303 s instead of 261 s average delay, 34% instead of 29% late).
 
 | metric | returns |
 |--------|---------|
-| `speed` | `avgSpeedKmh` over vehicles that report a speed (~60%) |
+| `speed` | `avgSpeedKmh` over buses on a trip that report a speed (~half of them) |
 | `deviation` | `avgDelaySec` (+ = late) and `avgAbsDelaySec`; departure delay, falling back to arrival; unknown delays skipped |
 | `punctuality` | `earlyPct` / `onTimePct` / `latePct`; on time = 1 min early to 5 min late |
-| `vehicles` | `active` and `bunched`, averaged per snapshot. Bunched = within 250 m (straight line) of another bus on the same route and direction, both past their first stop |
+| `vehicles` | `active` and `bunched`, averaged per TripUpdates poll (polls without a route's buses count as 0). Bunched = within 250 m (straight line) of another bus on the same route and direction, both past their first stop; positions come from the nearest VehiclePositions poll within 2 min |
 
-Bunching takes direction and first stop from the static GTFS, falling back to
-the realtime `direction_id` when the trip isn't found there.
+Bunching uses `directionId` (from the static GTFS, else realtime) and each
+trip's first stop from the static GTFS version it matched (`gtfsVersion`).
 
 ## Polling and retries
 
@@ -162,9 +168,8 @@ documents the collections):
   zip, not `feed_version` or the ETag. Any changed file is a new version; a
   re-uploaded identical zip isn't.
 - **Each version is kept** (its original zip, plus trips, shapes, stops and
-  routes for lookups) until its end date is more than `RETENTION_DAYS` ago,
-  so every retained snapshot can still be matched. The version LTC currently
-  serves is never deleted.
+  routes for lookups) indefinitely, like the realtime data, so every stored
+  document can still be matched to the static data in effect at the time.
 - **Pick the version by the trip's service date**, not "latest": LTC
   publishes versions a few days before they take effect.
 
@@ -188,7 +193,6 @@ Lookups (each takes the Mongo `Database`):
 | `VEHICLE_POSITIONS_COLLECTION` | `vehicle_observations` |
 | `TRIP_UPDATES_POLL_INTERVAL_S` | `POLL_INTERVAL_S`, which defaults to `60` |
 | `VEHICLE_POSITIONS_POLL_INTERVAL_S` | `30` (LTC publishes every 30 s; denser tracks for stop arrival times) |
-| `RETENTION_DAYS` | `35`. **TODO:** raise once real storage numbers are in; restarting the poller updates the TTL in place |
-| `STORAGE_BUDGET_GB` | `12`, used only for the hourly storage projection in the logs |
+| `STORAGE_BUDGET_GB` | `12`, used only for the hourly storage log (days until the budget is used up) |
 | `STORE_VEHICLE_POSITIONS` | `1` |
 | `STATIC_GTFS_URL` | `https://www.londontransit.ca/gtfsfeed/google_transit.zip` |
