@@ -6,11 +6,14 @@ import { delayColour, delayDomain, formatDelay } from "./colours";
 import RouteMap from "./RouteMap";
 import StopFinder from "./StopFinder";
 
-// Sidebar beside the map: click routes to highlight them on the map, or find
-// a stop to see its live arrivals (the stop and its routes are highlighted).
-// children: overlays for the map (the legend).
-export default function MapExplorer({ routes, children }) {
-  const [tab, setTab] = useState("routes");
+const NONE = [];
+
+// Sidebar beside the map. mode "historical": click routes to highlight them
+// on the map, coloured by average delay. mode "live": find a stop to see its
+// live arrivals (the stop and its routes are highlighted). children: overlays
+// for the map (the legend).
+export default function MapExplorer({ mode, routes, children }) {
+  const live = mode === "live";
   const [stop, setStop] = useState(null);
   const [selected, setSelected] = useState([]);
   const [hovered, setHovered] = useState(null);
@@ -27,30 +30,17 @@ export default function MapExplorer({ routes, children }) {
 
   return (
     <div className="map-layout">
-      <aside className="route-list" aria-label={tab === "routes" ? "Routes" : "Stops"}>
+      <aside className="route-list" aria-label={live ? "Stops" : "Routes"}>
         <div className="route-list-head">
-          <div className="sidebar-tabs" role="tablist">
-            {["routes", "stops"].map((t) => (
-              <button
-                key={t}
-                type="button"
-                role="tab"
-                aria-selected={tab === t}
-                className="sidebar-tab"
-                onClick={() => setTab(t)}
-              >
-                {t === "routes" ? "Routes" : "Stops"}
-              </button>
-            ))}
-          </div>
-          {tab === "routes" && selected.length > 0 && (
+          <h2>{live ? "Stops" : "Routes"}</h2>
+          {!live && selected.length > 0 && (
             <button type="button" className="route-clear" onClick={() => setSelected([])}>
               <MdClose />
               Clear {selected.length}
             </button>
           )}
         </div>
-        {tab === "stops" ? (
+        {live ? (
           <StopFinder stop={stop} onSelect={setStop} />
         ) : (
           <>
@@ -91,8 +81,9 @@ export default function MapExplorer({ routes, children }) {
       <div className="map-wrap">
         <RouteMap
           routes={routes}
-          selected={tab === "stops" && stop ? stop.routes : selected}
-          stop={tab === "stops" ? stop : null}
+          selected={live ? (stop?.routes ?? NONE) : selected}
+          stop={live ? stop : null}
+          showDelays={!live}
           hovered={hovered}
           onHover={setHovered}
         />

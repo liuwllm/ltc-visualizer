@@ -29,7 +29,11 @@ const COLOURED_LAYERS = {
 };
 const lineWidth = (low, high) => ["interpolate", ["linear"], ["zoom"], 10, low, 15, high];
 
-function popupContent({ route, name, avgDelaySec, samples, buses }) {
+// Every route in one colour when delays aren't shown (the real-time view).
+const PLAIN_COLOUR = "#6fa3d6";
+const NEVER = ["==", 1, 0];
+
+function popupContent({ route, name, avgDelaySec, samples, buses }, showDelays) {
   // Built with textContent: names come from the database.
   const root = document.createElement("div");
   root.className = "route-popup";
@@ -38,8 +42,8 @@ function popupContent({ route, name, avgDelaySec, samples, buses }) {
   root.append(title);
   for (const text of [
     name,
-    `Average delay: ${formatDelay(avgDelaySec)}`,
-    samples ? `${buses} buses · ${samples} samples` : null,
+    showDelays ? `Average delay: ${formatDelay(avgDelaySec)}` : null,
+    showDelays && samples ? `${buses} buses · ${samples} samples` : null,
   ]) {
     if (!text) continue;
     const line = document.createElement("div");
@@ -49,11 +53,20 @@ function popupContent({ route, name, avgDelaySec, samples, buses }) {
   return root;
 }
 
-function setColours(map, routes) {
+// Colour routes by average delay (dashed grey without data), or all plainly.
+function setColours(map, routes, showDelays) {
+  if (!showDelays) {
+    for (const [layer, property] of Object.entries(COLOURED_LAYERS)) map.setPaintProperty(layer, property, PLAIN_COLOUR);
+    map.setFilter("routes-line", null);
+    map.setFilter("routes-no-data", NEVER);
+    return;
+  }
   const colour = lineColour(routes);
   for (const [layer, property] of Object.entries(COLOURED_LAYERS)) {
     map.setPaintProperty(layer, property, layer === "routes-line" ? colour : ["case", hasDelay, colour, NO_DATA_COLOUR]);
   }
+  map.setFilter("routes-line", hasDelay);
+  map.setFilter("routes-no-data", ["!", hasDelay]);
 }
 
 // Selected routes drawn thick and labelled on top; the rest faded.
@@ -121,7 +134,7 @@ function focusStop(map, stop) {
   map.flyTo({ center: [stop.lon, stop.lat], zoom: Math.max(map.getZoom(), STOP_ZOOM), duration: 600 });
 }
 
-function addRouteLayers(map, routes) {
+function addRouteLayers(map, routes, showDelays) {
   map.addSource("routes", { type: "geojson", data: routes });
   const lineLayout = { "line-cap": "round", "line-join": "round" };
   // White casing so overlapping routes stay readable.
@@ -189,20 +202,21 @@ function addRouteLayers(map, routes) {
       "text-halo-width": 2,
     },
   });
-  setColours(map, routes);
+  setColours(map, routes, showDelays);
 }
 
 // routes: GeoJSON from /map/routes. selected: route numbers to highlight.
 // stop: {lat, lon} of a stop to mark and zoom to (instead of fitting the
 // selected routes), or null. hovered: route number to emphasise, or null.
-// onHover(route | null) reports the route under the mouse.
-export default function RouteMap({ routes, selected, stop = null, hovered, onHover }) {
+// onHover(route | null) reports the route under the mouse. showDelays:
+// colour routes by average delay, or draw them all in one colour.
+export default function RouteMap({ routes, selected, stop = null, hovered, onHover, showDelays = true }) {
   const container = useRef(null);
   const mapRef = useRef(null);
-  const latest = useRef({ routes, selected, stop, hovered, onHover });
+  const latest = useRef({ routes, selected, stop, hovered, onHover, showDelays });
 
   useEffect(() => {
-    latest.current = { routes, selected, stop, hovered, onHover };
+    latest.current = { routes, selected, stop, hovered, onHover, showDelays };
   });
 
   // Create the map once; maplibre-gl needs the browser, so load it here.
@@ -223,8 +237,8 @@ export default function RouteMap({ routes, selected, stop = null, hovered, onHov
       const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 8 });
 
       map.on("load", () => {
-        const { routes, selected, stop, hovered } = latest.current;
-        addRouteLayers(map, routes);
+        const { routes, selected, stop, hovered, showDelays } = latest.current;
+        addRouteLayers(map, routes, showDelays);
         addStopLayers(map, stop);
         setSelection(map, selected);
         map.setFilter("routes-hover", isRoute(hovered));
@@ -239,7 +253,7 @@ export default function RouteMap({ routes, selected, stop = null, hovered, onHov
             // Feature properties come back as strings or numbers; "null" for missing.
             const props = { ...feature.properties };
             props.avgDelaySec = props.avgDelaySec == null || props.avgDelaySec === "null" ? null : Number(props.avgDelaySec);
-            popup.setLngLat(e.lngLat).setDOMContent(popupContent(props)).addTo(map);
+            popup.setLngLat(e.lngLat).setDOMContent(popupContent(props, latest.current.showDelays)).addTo(map);
           });
           map.on("mouseleave", layer, () => {
             map.getCanvas().style.cursor = "";
@@ -256,14 +270,14 @@ export default function RouteMap({ routes, selected, stop = null, hovered, onHov
     };
   }, []);
 
-  // New data (e.g. another time range) without recreating the map.
+  // New data (e.g. another time range) or view without recreating the map.
   useEffect(() => {
     const map = mapRef.current;
     if (map?.getSource("routes")) {
       map.getSource("routes").setData(routes);
-      setColours(map, routes);
+      setColours(map, routes, showDelays);
     }
-  }, [routes]);
+  }, [routes, showDelays]);
 
   // Selection changes: highlight, and zoom to what's selected (unless a stop
   // is shown: the map stays on the stop).

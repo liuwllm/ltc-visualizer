@@ -52,15 +52,55 @@ function summary(routes, range) {
   )})`;
 }
 
+const VIEWS = [
+  { key: "historical", label: "Historical delays" },
+  { key: "live", label: "Real-time" },
+];
+
+function ViewTabs({ view }) {
+  return (
+    <nav className="view-tabs" aria-label="Map view">
+      {VIEWS.map((v) => (
+        <Link
+          key={v.key}
+          href={{ query: v.key === "live" ? { view: "live" } : {} }}
+          className={`view-tab${v.key === view ? " active" : ""}`}
+          aria-current={v.key === view ? "page" : undefined}
+        >
+          {v.label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
 async function MapView({ searchParams }) {
   await connection(); // always render with the latest data
   const query = await searchParams;
+  const view = query.view === "live" ? "live" : "historical";
   const range = pickRange(query.range);
   const to = new Date();
   const routes = await getRoutes(new Date(to - range.ms), to);
+  const empty = { type: "FeatureCollection", features: [] };
+
+  if (view === "live") {
+    return (
+      <>
+        <ViewTabs view={view} />
+        <div className="toolbar map-toolbar">
+          <p className="muted">
+            Live arrivals from LTC&apos;s real-time feed, checked every 30 s. Find a stop to see how early or late each
+            bus is predicted to be.
+          </p>
+        </div>
+        <MapExplorer mode="live" routes={routes ?? empty} />
+      </>
+    );
+  }
 
   return (
     <>
+      <ViewTabs view={view} />
       <div className="toolbar map-toolbar">
         <p className="muted">
           {routes == null
@@ -75,7 +115,7 @@ async function MapView({ searchParams }) {
           </Link>
         ))}
       </div>
-      <MapExplorer routes={routes ?? { type: "FeatureCollection", features: [] }}>
+      <MapExplorer mode="historical" routes={routes ?? empty}>
         <Legend domain={routes && delayDomain(routes.features)} />
       </MapExplorer>
     </>

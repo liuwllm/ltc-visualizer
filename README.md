@@ -147,7 +147,7 @@ buses run next. `backend/live.js` fetches the feed every
 `If-None-Match`, decodes each new version once into stop id -> visits, and
 answers requests from memory. Delays at stops a bus hasn't reached are LTC's
 predictions, not observed arrivals. Responses include `feedTimestamp` and the
-last `error`, so a stale feed is visible. The map page's **Stops** tab uses
+last `error`, so a stale feed is visible. The map page's **Real-time** view (`/map?view=live`) uses
 these through the frontend's `/api/stops` route handlers (the browser can't
 reach the backend) and refreshes every 10 s.
 

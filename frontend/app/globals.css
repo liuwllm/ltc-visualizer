@@ -422,31 +422,29 @@ a {
   font-size: 13px;
 }
 
-/* Sidebar tabs: Routes / Stops */
-.sidebar-tabs {
+/* Map page views: Historical delays / Real-time */
+.view-tabs {
   display: flex;
   gap: 4px;
-  margin-right: auto;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
 }
 
-.sidebar-tab {
-  padding: 4px 12px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: none;
+.view-tab {
+  margin-bottom: -1px;
+  padding: 8px 14px;
+  border-bottom: 3px solid transparent;
   color: var(--muted);
-  font: inherit;
   font-size: 14px;
   font-weight: 600;
-  cursor: pointer;
 }
 
-.sidebar-tab:hover {
+.view-tab:hover {
   color: var(--primary);
 }
 
-.sidebar-tab[aria-selected="true"] {
-  background: var(--primary-tint);
+.view-tab.active {
+  border-bottom-color: var(--secondary);
   color: var(--primary);
 }
 
