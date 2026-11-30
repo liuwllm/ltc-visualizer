@@ -86,6 +86,41 @@ function fitRoutes(map, routes, selected) {
   map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: 15, duration: 600 });
 }
 
+const EMPTY = { type: "FeatureCollection", features: [] };
+const STOP_ZOOM = 15;
+
+const stopData = (stop) =>
+  stop?.lat != null && stop?.lon != null
+    ? { type: "Feature", geometry: { type: "Point", coordinates: [stop.lon, stop.lat] }, properties: {} }
+    : EMPTY;
+
+// The chosen stop: a large LTC-green dot over the routes.
+function addStopLayers(map, stop) {
+  map.addSource("stop", { type: "geojson", data: stopData(stop) });
+  map.addLayer({
+    id: "stop-halo",
+    type: "circle",
+    source: "stop",
+    paint: { "circle-radius": 16, "circle-color": "#6cb33f", "circle-opacity": 0.25 },
+  });
+  map.addLayer({
+    id: "stop-dot",
+    type: "circle",
+    source: "stop",
+    paint: {
+      "circle-radius": 7,
+      "circle-color": "#6cb33f",
+      "circle-stroke-color": "#ffffff",
+      "circle-stroke-width": 3,
+    },
+  });
+}
+
+function focusStop(map, stop) {
+  if (stop?.lat == null || stop?.lon == null) return;
+  map.flyTo({ center: [stop.lon, stop.lat], zoom: Math.max(map.getZoom(), STOP_ZOOM), duration: 600 });
+}
+
 function addRouteLayers(map, routes) {
   map.addSource("routes", { type: "geojson", data: routes });
   const lineLayout = { "line-cap": "round", "line-join": "round" };
@@ -158,15 +193,16 @@ function addRouteLayers(map, routes) {
 }
 
 // routes: GeoJSON from /map/routes. selected: route numbers to highlight.
-// hovered: route number to emphasise, or null. onHover(route | null) reports
-// the route under the mouse.
-export default function RouteMap({ routes, selected, hovered, onHover }) {
+// stop: {lat, lon} of a stop to mark and zoom to (instead of fitting the
+// selected routes), or null. hovered: route number to emphasise, or null.
+// onHover(route | null) reports the route under the mouse.
+export default function RouteMap({ routes, selected, stop = null, hovered, onHover }) {
   const container = useRef(null);
   const mapRef = useRef(null);
-  const latest = useRef({ routes, selected, hovered, onHover });
+  const latest = useRef({ routes, selected, stop, hovered, onHover });
 
   useEffect(() => {
-    latest.current = { routes, selected, hovered, onHover };
+    latest.current = { routes, selected, stop, hovered, onHover };
   });
 
   // Create the map once; maplibre-gl needs the browser, so load it here.
@@ -187,11 +223,13 @@ export default function RouteMap({ routes, selected, hovered, onHover }) {
       const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 8 });
 
       map.on("load", () => {
-        const { routes, selected, hovered } = latest.current;
+        const { routes, selected, stop, hovered } = latest.current;
         addRouteLayers(map, routes);
+        addStopLayers(map, stop);
         setSelection(map, selected);
         map.setFilter("routes-hover", isRoute(hovered));
-        if (selected.length) fitRoutes(map, routes, selected);
+        if (stop) focusStop(map, stop);
+        else if (selected.length) fitRoutes(map, routes, selected);
         mapRef.current = map;
         for (const layer of ["routes-line", "routes-no-data", "routes-selected"]) {
           map.on("mousemove", layer, (e) => {
@@ -227,13 +265,21 @@ export default function RouteMap({ routes, selected, hovered, onHover }) {
     }
   }, [routes]);
 
-  // Selection changes: highlight, and zoom to what's selected.
+  // Selection changes: highlight, and zoom to what's selected (unless a stop
+  // is shown: the map stays on the stop).
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     setSelection(map, selected);
-    if (selected.length) fitRoutes(map, latest.current.routes, selected);
+    if (selected.length && !latest.current.stop) fitRoutes(map, latest.current.routes, selected);
   }, [selected]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map?.getSource("stop")) return;
+    map.getSource("stop").setData(stopData(stop));
+    focusStop(map, stop);
+  }, [stop]);
 
   useEffect(() => {
     mapRef.current?.setFilter("routes-hover", isRoute(hovered));

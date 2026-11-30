@@ -9,6 +9,13 @@
   --border: #dde3e9;
   --text: #1c2630;
   --muted: #5f6b77;
+  /* Bus punctuality at a stop */
+  --on-time: #3b7a1e;
+  --on-time-tint: #eef6e8;
+  --early: #8a5300;
+  --early-tint: #fff3df;
+  --late: #b42318;
+  --late-tint: #fdecea;
 }
 
 * {
@@ -213,7 +220,7 @@ a {
 
 .map-layout {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 300px 1fr;
   gap: 16px;
   height: calc(100vh - 150px);
   min-height: 420px;
@@ -413,6 +420,181 @@ a {
 .route-empty {
   padding: 8px;
   font-size: 13px;
+}
+
+/* Sidebar tabs: Routes / Stops */
+.sidebar-tabs {
+  display: flex;
+  gap: 4px;
+  margin-right: auto;
+}
+
+.sidebar-tab {
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sidebar-tab:hover {
+  color: var(--primary);
+}
+
+.sidebar-tab[aria-selected="true"] {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+
+/* Stop search and live arrivals */
+.stop-item .route-meta {
+  font-size: 13px;
+}
+
+.stop-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 14px 12px;
+}
+
+.stop-head {
+  margin-bottom: 8px;
+}
+
+.stop-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.stop-sub {
+  margin: 2px 0 8px;
+  font-size: 12px;
+}
+
+.stop-message {
+  font-size: 13px;
+}
+
+.live-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.live-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--secondary);
+}
+
+.live-warning {
+  color: var(--late);
+}
+
+.live-warning .live-dot {
+  background: var(--late);
+}
+
+/* Not the sidebar's scrolling list: the whole panel scrolls. */
+.route-list .stop-route-list,
+.route-list .arrivals {
+  flex: none;
+  overflow: visible;
+  list-style: none;
+  padding: 0;
+}
+
+.stop-route {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.stop-route-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.arrival {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
+  grid-template-areas:
+    "due time deviation"
+    "due headsign headsign";
+  align-items: center;
+  column-gap: 8px;
+  padding: 5px 0;
+  font-size: 12px;
+}
+
+.arrival-off {
+  opacity: 0.6;
+}
+
+.arrival-due {
+  grid-area: due;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.arrival-times {
+  grid-area: time;
+  white-space: nowrap;
+}
+
+.arrival-headsign {
+  grid-area: headsign;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.deviation {
+  grid-area: deviation;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.deviation-on-time {
+  background: var(--on-time-tint);
+  color: var(--on-time);
+}
+
+.deviation-early {
+  background: var(--early-tint);
+  color: var(--early);
+}
+
+.deviation-late {
+  background: var(--late-tint);
+  color: var(--late);
+}
+
+.deviation-unknown {
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.arrivals-none {
+  margin-top: 2px;
+  font-size: 12px;
 }
 
 .route-popup {

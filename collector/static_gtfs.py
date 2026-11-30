@@ -26,7 +26,8 @@ Collections, all keyed by `version` (the content hash). Dates are GTFS
                     first_stop_sequence, last_stop_sequence}
     gtfs_shapes    {version, shape_id, points: [[lon, lat], ...],
                     dist_m: [...]}  # cumulative distance along the shape
-    gtfs_stops     {version, stop_id, code, name, lat, lon}
+    gtfs_stops     {version, stop_id, code, name, lat, lon,
+                    route_ids: [...]}  # routes with a trip calling at the stop
     gtfs_routes    {version, route_id, short_name, long_name, color}
     gtfs_files     GridFS bucket holding each version's zip (_id = version)
 """
@@ -45,7 +46,7 @@ from datetime import datetime, timezone
 
 import gridfs
 import requests
-from pymongo import ASCENDING, DESCENDING
+from pymongo import ASCENDING, DESCENDING, UpdateOne
 from pymongo.database import Database
 
 import db
@@ -196,7 +197,19 @@ def _shape_docs(files: dict[str, bytes], version: str) -> Iterator[dict]:
         }
 
 
+def _route_ids_by_stop(files: dict[str, bytes]) -> dict[str, list[str]]:
+    """stop_id -> sorted route ids of every trip that calls at the stop."""
+    route_by_trip = {row["trip_id"]: row.get("route_id") for row in _rows(files, "trips.txt")}
+    routes: dict[str, set[str]] = {}
+    for row in _rows(files, "stop_times.txt"):
+        route_id = route_by_trip.get(row["trip_id"])
+        if route_id:
+            routes.setdefault(row["stop_id"], set()).add(route_id)
+    return {stop_id: sorted(ids) for stop_id, ids in routes.items()}
+
+
 def _stop_docs(files: dict[str, bytes], version: str) -> Iterator[dict]:
+    route_ids = _route_ids_by_stop(files)
     for row in _rows(files, "stops.txt"):
         yield {
             "version": version,
@@ -205,6 +218,7 @@ def _stop_docs(files: dict[str, bytes], version: str) -> Iterator[dict]:
             "name": row.get("stop_name") or None,
             "lat": _float_or_none(row.get("stop_lat")),
             "lon": _float_or_none(row.get("stop_lon")),
+            "route_ids": route_ids.get(row["stop_id"], []),
         }
 
 
@@ -237,6 +251,24 @@ def ensure_indexes(database: Database) -> None:
 
 def _files_bucket(database: Database) -> gridfs.GridFS:
     return gridfs.GridFS(database, collection=FILES_BUCKET)
+
+
+def backfill_stop_routes(database: Database) -> None:
+    """Add route_ids to the stops of versions imported before it existed."""
+    for version in database[STOPS].distinct("version", {"route_ids": {"$exists": False}}):
+        bucket = _files_bucket(database)
+        if not bucket.exists(version):
+            continue
+        route_ids = _route_ids_by_stop(_read_zip(bucket.get(version).read()))
+        updates = [
+            UpdateOne({"_id": stop["_id"]}, {"$set": {"route_ids": route_ids.get(stop["stop_id"], [])}})
+            for stop in database[STOPS].find(
+                {"version": version, "route_ids": {"$exists": False}}, projection={"stop_id": 1}
+            )
+        ]
+        if updates:
+            database[STOPS].bulk_write(updates, ordered=False)
+        log.info("Added route_ids to the stops of static GTFS %s", version[:12])
 
 
 def _delete_version_data(database: Database, version: str) -> None:
@@ -298,6 +330,7 @@ def check_for_update(database: Database, session: requests.Session) -> str | Non
     Returns the new version id, or None if nothing changed.
     """
     ensure_indexes(database)
+    backfill_stop_routes(database)
     versions = database[VERSIONS]
     current = latest_version(database)
     headers = {}
@@ -459,7 +492,7 @@ def get_shapes(
 def get_stops(
     database: Database, version: str, stop_ids: Iterable[str] | None = None
 ) -> dict[str, dict]:
-    """stop_id -> {code, name, lat, lon} for one version."""
+    """stop_id -> {code, name, lat, lon, route_ids} for one version."""
     return _find(database, STOPS, version, stop_ids)
 
 

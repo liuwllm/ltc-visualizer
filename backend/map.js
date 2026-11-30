@@ -10,7 +10,7 @@ const today = () => new Date().toISOString().slice(0, 10).replaceAll("-", "");
 
 // The static GTFS version in effect today, else the one seen most recently
 // (LTC publishes versions before they take effect).
-async function currentVersion(db) {
+export async function currentVersion(db) {
   const versions = db.collection("gtfs_versions");
   const date = today();
   return (

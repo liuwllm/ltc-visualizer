@@ -1,5 +1,6 @@
 import express from "express";
 import { MongoClient } from "mongodb";
+import { LiveFeed } from "./live.js";
 import { routeMap } from "./map.js";
 import { METRICS } from "./metrics.js";
 
@@ -12,6 +13,8 @@ const PORT = Number(process.env.PORT ?? 3000);
 const client = new MongoClient(MONGO_URI, { serverSelectionTimeoutMS: 10_000 });
 await client.connect();
 const db = client.db(MONGO_DB);
+
+const live = new LiveFeed(db).start();
 
 const app = express();
 
@@ -62,8 +65,27 @@ app.get("/map/routes", async (req, res) => {
   res.json(await routeMap(db, from, to));
 });
 
+// GET /stops?q=<text>: stops whose name, code or id matches, best first.
+app.get("/stops", async (req, res) => {
+  res.json({ stops: await live.search(String(req.query.q ?? "")) });
+});
+
+// GET /stops/<stopId>: the stop, the routes serving it, and live arrivals
+// (predicted vs scheduled) from LTC's TripUpdates feed, refreshed every 30 s.
+app.get("/stops/:stopId", async (req, res) => {
+  const detail = await live.stopDetail(req.params.stopId);
+  if (!detail) {
+    res.status(404).json({ error: `unknown stop ${req.params.stopId}` });
+    return;
+  }
+  res.json(detail);
+});
+
 const server = app.listen(PORT, () => console.log(`Listening on port ${PORT}`));
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => server.close(() => client.close()));
+  process.on(signal, () => {
+    live.stop();
+    server.close(() => client.close());
+  });
 }

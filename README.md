@@ -132,6 +132,30 @@ before (e.g. 303 s instead of 261 s average delay, 34% instead of 29% late).
 | `punctuality` | `earlyPct` / `onTimePct` / `latePct`; on time = 1 min early to 5 min late |
 | `vehicles` | `active` and `bunched`, averaged per TripUpdates poll (polls without a route's buses count as 0). Bunched = within 250 m (straight line) of another bus on the same route and direction, both past their first stop; positions come from the nearest VehiclePositions poll within 2 min |
 
+### Live stop arrivals
+
+`GET /stops?q=<text>` searches stops by name, stop code or id (best matches
+first, up to 20). `GET /stops/<stopId>` returns the stop, every route serving
+it, and the buses due there in the next 90 minutes, soonest first: predicted
+and scheduled time, `delaySeconds` (+ = late) and `status`
+(`early` / `on-time` / `late` / `unknown`, same thresholds as `punctuality`).
+
+These come straight from LTC's live TripUpdates feed, not Mongo: the poller
+only stores each bus's current trip, while the feed also predicts the trips
+buses run next. `backend/live.js` fetches the feed every
+`LIVE_FEED_POLL_INTERVAL_S` (default 30, LTC publishes every 30 s) with
+`If-None-Match`, decodes each new version once into stop id -> visits, and
+answers requests from memory. Delays at stops a bus hasn't reached are LTC's
+predictions, not observed arrivals. Responses include `feedTimestamp` and the
+last `error`, so a stale feed is visible. The map page's **Stops** tab uses
+these through the frontend's `/api/stops` route handlers (the browser can't
+reach the backend) and refreshes every 10 s.
+
+Stop names and the routes serving each stop come from the static GTFS
+(`gtfs_stops.route_ids`, built from `stop_times.txt`). Versions imported
+before that field existed are filled in by the poller's next static GTFS
+check.
+
 Bunching uses `directionId` (from the static GTFS, else realtime) and each
 trip's first stop from the static GTFS version it matched (`gtfsVersion`).
 
@@ -167,8 +191,8 @@ documents the collections):
 - **Versions are identified by their contents**: a hash of every file in the
   zip, not `feed_version` or the ETag. Any changed file is a new version; a
   re-uploaded identical zip isn't.
-- **Each version is kept** (its original zip, plus trips, shapes, stops and
-  routes for lookups) indefinitely, like the realtime data, so every stored
+- **Each version is kept** (its original zip, plus trips, shapes, stops with
+  the routes serving them, and routes for lookups) indefinitely, like the realtime data, so every stored
   document can still be matched to the static data in effect at the time.
 - **Pick the version by the trip's service date**, not "latest": LTC
   publishes versions a few days before they take effect.
@@ -195,4 +219,5 @@ Lookups (each takes the Mongo `Database`):
 | `VEHICLE_POSITIONS_POLL_INTERVAL_S` | `30` (LTC publishes every 30 s; denser tracks for stop arrival times) |
 | `STORAGE_BUDGET_GB` | `12`, used only for the hourly storage log (days until the budget is used up) |
 | `STORE_VEHICLE_POSITIONS` | `1` |
+| `LIVE_FEED_POLL_INTERVAL_S` | `30` (backend: how often the live stop arrivals re-fetch TripUpdates) |
 | `STATIC_GTFS_URL` | `https://www.londontransit.ca/gtfsfeed/google_transit.zip` |
