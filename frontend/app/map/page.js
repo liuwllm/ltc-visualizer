@@ -52,9 +52,10 @@ function summary(routes, range) {
   )})`;
 }
 
+// Real-time (?view=live) is the default; Historical delays is ?view=historical.
 const VIEWS = [
-  { key: "historical", label: "Historical delays" },
   { key: "live", label: "Real-time" },
+  { key: "historical", label: "Historical delays" },
 ];
 
 function ViewTabs({ view }) {
@@ -63,7 +64,7 @@ function ViewTabs({ view }) {
       {VIEWS.map((v) => (
         <Link
           key={v.key}
-          href={{ query: v.key === "live" ? { view: "live" } : {} }}
+          href={{ query: { view: v.key } }}
           className={`view-tab${v.key === view ? " active" : ""}`}
           aria-current={v.key === view ? "page" : undefined}
         >
@@ -77,7 +78,7 @@ function ViewTabs({ view }) {
 async function MapView({ searchParams }) {
   await connection(); // always render with the latest data
   const query = await searchParams;
-  const view = query.view === "live" ? "live" : "historical";
+  const view = query.view === "historical" ? "historical" : "live";
   const range = pickRange(query.range);
   const to = new Date();
   const routes = await getRoutes(new Date(to - range.ms), to);
@@ -110,7 +111,7 @@ async function MapView({ searchParams }) {
               : "No routes yet: the static GTFS hasn't been imported."}
         </p>
         {RANGES.map((r) => (
-          <Link key={r.key} href={{ query: { range: r.key } }} className={`pill${r === range ? " active" : ""}`}>
+          <Link key={r.key} href={{ query: { view: "historical", range: r.key } }} className={`pill${r === range ? " active" : ""}`}>
             {r.label}
           </Link>
         ))}

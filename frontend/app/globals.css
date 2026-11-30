@@ -12,10 +12,12 @@
   /* Bus punctuality at a stop */
   --on-time: #3b7a1e;
   --on-time-tint: #eef6e8;
-  --early: #8a5300;
-  --early-tint: #fff3df;
-  --late: #b42318;
-  --late-tint: #fdecea;
+  --early: #7a5c00;
+  --early-tint: #fbf3cf;
+  --late: #b54708; /* over 1 min late */
+  --late-tint: #ffecdc;
+  --very-late: #b42318; /* over 5 min late */
+  --very-late-tint: #fdecea;
 }
 
 * {
@@ -497,11 +499,11 @@ a {
 }
 
 .live-warning {
-  color: var(--late);
+  color: var(--very-late);
 }
 
 .live-warning .live-dot {
-  background: var(--late);
+  background: var(--very-late);
 }
 
 /* Not the sidebar's scrolling list: the whole panel scrolls. */
@@ -511,6 +513,108 @@ a {
   overflow: visible;
   list-style: none;
   padding: 0;
+}
+
+/* Deviation of the next bus per route: all routes, and the ticked ones */
+.stop-metric {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.stop-metric-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stop-metric-head h4 {
+  margin-right: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.stop-metric-clear {
+  border: none;
+  background: none;
+  color: var(--primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.stop-metric-value {
+  margin: 2px 0 6px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.stop-metric-unit {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.status-on-time {
+  color: var(--on-time);
+}
+
+.status-early {
+  color: var(--early);
+}
+
+.status-late {
+  color: var(--late);
+}
+
+.status-very-late {
+  color: var(--very-late);
+}
+
+.stop-metric-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.stop-metric-note,
+.stop-metric-empty {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.route-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0 4px;
+}
+
+.route-pill {
+  min-width: 34px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.route-pill:hover {
+  border-color: var(--primary);
+}
+
+.route-pill[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
 }
 
 .stop-route {
@@ -528,7 +632,7 @@ a {
 
 .arrival {
   display: grid;
-  grid-template-columns: 58px minmax(0, 1fr) auto;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
   grid-template-areas:
     "due time deviation"
     "due headsign headsign";
@@ -583,6 +687,11 @@ a {
 .deviation-late {
   background: var(--late-tint);
   color: var(--late);
+}
+
+.deviation-very-late {
+  background: var(--very-late-tint);
+  color: var(--very-late);
 }
 
 .deviation-unknown {

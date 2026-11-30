@@ -11,7 +11,77 @@ const STALE_MS = 2 * 60_000; // warn when the feed we have is older than this
 const NEXT_PER_ROUTE = 3;
 const TIME_ZONE = "America/Toronto";
 
-const STATUS_LABELS = { early: "Early", "on-time": "On time", late: "Late", unknown: "No estimate" };
+const STATUS_LABELS = {
+  early: "Over 1 min early",
+  "on-time": "Within 1 min",
+  late: "Over 1 min late",
+  "very-late": "Over 5 min late",
+  unknown: "No estimate",
+};
+
+// How early or late a bus is, for colours and counts: on time = within 1 min
+// either way; past 1 min late is late (orange), past 5 min very late (red).
+const deviationLevel = (delaySeconds) => {
+  if (delaySeconds == null) return "unknown";
+  if (delaySeconds < -60) return "early";
+  if (delaySeconds > 300) return "very-late";
+  if (delaySeconds > 60) return "late";
+  return "on-time";
+};
+const arrivalTime = (a) => new Date(a.predictedTime ?? a.scheduledTime);
+
+// Each route's next incoming bus: the first one not yet past the stop that
+// isn't cancelled or skipping it, or null.
+const nextBus = (route, now) => route.arrivals.find((a) => !a.cancelled && !a.skipped && arrivalTime(a) >= now) ?? null;
+
+// Deviation of the next bus on each of routes: average delay and how many are
+// early / on time / late. Buses without an estimate are left out.
+function summarize(routes, now) {
+  const delays = routes.map((r) => nextBus(r, now)?.delaySeconds).filter((d) => d != null);
+  const counts = { early: 0, "on-time": 0, late: 0 };
+  for (const d of delays) {
+    const level = deviationLevel(d);
+    counts[level === "very-late" ? "late" : level] += 1;
+  }
+  return {
+    routes: routes.length,
+    estimated: delays.length,
+    avgDelaySec: delays.length ? Math.round(delays.reduce((a, b) => a + b, 0) / delays.length) : null,
+    counts,
+  };
+}
+
+// action: a control beside the title. children: shown under the title.
+function StopMetric({ title, summary, empty, action, children }) {
+  const status = deviationLevel(summary.avgDelaySec);
+  return (
+    <section className="stop-metric">
+      <div className="stop-metric-head">
+        <h4>{title}</h4>
+        {action}
+      </div>
+      {children}
+      {summary.avgDelaySec == null ? (
+        <p className="muted stop-metric-empty">{empty}</p>
+      ) : (
+        <>
+          <div className={`stop-metric-value status-${status}`}>
+            {summary.avgDelaySec === 0 ? "On time" : formatDelay(summary.avgDelaySec)}
+            <span className="stop-metric-unit"> on average</span>
+          </div>
+          <div className="stop-metric-counts">
+            <span className="deviation deviation-early">{summary.counts.early} early</span>
+            <span className="deviation deviation-on-time">{summary.counts["on-time"]} on time</span>
+            <span className="deviation deviation-late">{summary.counts.late} late</span>
+          </div>
+          <p className="muted stop-metric-note">
+            Next bus on {summary.estimated} of {summary.routes} route{summary.routes === 1 ? "" : "s"}
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
 
 function clockTime(iso) {
   return new Date(iso).toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit", timeZone: TIME_ZONE });
@@ -92,7 +162,8 @@ function RouteList({ routes }) {
 }
 
 function Arrival({ arrival, now }) {
-  const { predictedTime, scheduledTime, delaySeconds, status, skipped, cancelled } = arrival;
+  const { predictedTime, scheduledTime, delaySeconds, skipped, cancelled } = arrival;
+  const status = deviationLevel(delaySeconds);
   const time = predictedTime ?? scheduledTime;
   const note = cancelled ? "Cancelled" : skipped ? "Skips this stop" : null;
   return (
@@ -122,6 +193,7 @@ function Arrival({ arrival, now }) {
 
 function StopDetail({ stopId, now }) {
   const { detail, error } = useStopDetail(stopId);
+  const [picked, setPicked] = useState([]);
   if (!detail) return <p className="muted stop-message">{error ?? "Loading live arrivals…"}</p>;
 
   const byRoute = new Map(detail.routes.map((r) => [r.route, { ...r, arrivals: [] }]));
@@ -136,6 +208,9 @@ function StopDetail({ stopId, now }) {
         : 0),
   );
   const stale = detail.feedTimestamp && now - new Date(detail.feedTimestamp) > STALE_MS;
+  const togglePick = (route) =>
+    setPicked((current) => (current.includes(route) ? current.filter((r) => r !== route) : [...current, route]));
+  const pickedRoutes = routes.filter((r) => picked.includes(r.route));
 
   return (
     <>
@@ -144,6 +219,33 @@ function StopDetail({ stopId, now }) {
         {detail.feedTimestamp ? `LTC data from ${ago(detail.feedTimestamp, now)}` : "Waiting for LTC's live feed…"}
         {(stale || detail.error || error) && " · live updates are failing, times may be out of date"}
       </p>
+      <StopMetric title="All routes" summary={summarize(routes, now)} empty="No buses due with an estimate." />
+      <StopMetric
+        title="Selected routes"
+        summary={summarize(pickedRoutes, now)}
+        empty={picked.length ? "No buses due on these routes." : "Pick routes to compare them."}
+        action={
+          picked.length > 0 && (
+            <button type="button" className="stop-metric-clear" onClick={() => setPicked([])}>
+              Clear
+            </button>
+          )
+        }
+      >
+        <div className="route-pills" role="group" aria-label="Routes in this metric">
+          {detail.routes.map(({ route }) => (
+            <button
+              key={route}
+              type="button"
+              className="route-pill"
+              aria-pressed={picked.includes(route)}
+              onClick={() => togglePick(route)}
+            >
+              {route}
+            </button>
+          ))}
+        </div>
+      </StopMetric>
       <ul className="stop-route-list">
         {routes.map((r) => (
           <li key={r.route} className="stop-route">
@@ -188,7 +290,7 @@ export default function StopFinder({ stop, onSelect }) {
           {stop.code ? `Stop #${stop.code} · ` : ""}
           <RouteList routes={stop.routes} />
         </p>
-        <StopDetail stopId={stop.stopId} now={now} />
+        <StopDetail key={stop.stopId} stopId={stop.stopId} now={now} />
       </div>
     );
   }

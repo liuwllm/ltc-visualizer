@@ -138,7 +138,9 @@ before (e.g. 303 s instead of 261 s average delay, 34% instead of 29% late).
 first, up to 20). `GET /stops/<stopId>` returns the stop, every route serving
 it, and the buses due there in the next 90 minutes, soonest first: predicted
 and scheduled time, `delaySeconds` (+ = late) and `status`
-(`early` / `on-time` / `late` / `unknown`, same thresholds as `punctuality`).
+(`early` = over 1 min early, `on-time` = within 1 min, `late` = over 1 min
+late, `very-late` = over 5 min late, or `unknown`; stricter than the
+`punctuality` metric's 1 min early to 5 min late).
 
 These come straight from LTC's live TripUpdates feed, not Mongo: the poller
 only stores each bus's current trip, while the feed also predicts the trips
@@ -147,9 +149,13 @@ buses run next. `backend/live.js` fetches the feed every
 `If-None-Match`, decodes each new version once into stop id -> visits, and
 answers requests from memory. Delays at stops a bus hasn't reached are LTC's
 predictions, not observed arrivals. Responses include `feedTimestamp` and the
-last `error`, so a stale feed is visible. The map page's **Real-time** view (`/map?view=live`) uses
+last `error`, so a stale feed is visible. The map page's **Real-time** view (`/map`, the default, or `/map?view=live`;
+`/map?view=historical` is the route delay map) uses
 these through the frontend's `/api/stops` route handlers (the browser can't
-reach the backend) and refreshes every 10 s.
+reach the backend) and refreshes every 10 s. Above the arrivals, the panel shows the stop's
+deviation: the average delay of the next incoming bus on each route (and how
+many are early / on time / late), for all routes and for the routes ticked in
+the list. These are live predictions, not a track record.
 
 Stop names and the routes serving each stop come from the static GTFS
 (`gtfs_stops.route_ids`, built from `stop_times.txt`). Versions imported

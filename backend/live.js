@@ -21,9 +21,10 @@ const FETCH_TIMEOUT_MS = 20_000;
 // Visits shown for a stop: from just passed to this far ahead.
 const PAST_MS = 60_000;
 const HORIZON_MS = 90 * 60_000;
-// Same as the punctuality metric: on time = 1 min early to 5 min late.
+// On time = within 1 min either way; late past 1 min, very late past 5 min.
 const EARLY_S = -60;
-const LATE_S = 300;
+const LATE_S = 60;
+const VERY_LATE_S = 300;
 const SEARCH_LIMIT = 20;
 
 const normRoute = (id) => String(id ?? "").replace(/^0+(?=.)/, "");
@@ -39,6 +40,7 @@ const iso = (seconds) => (seconds == null ? null : new Date(seconds * 1000).toIS
 export function punctuality(delaySeconds) {
   if (delaySeconds == null) return "unknown";
   if (delaySeconds < EARLY_S) return "early";
+  if (delaySeconds > VERY_LATE_S) return "very-late";
   if (delaySeconds > LATE_S) return "late";
   return "on-time";
 }
