@@ -287,6 +287,51 @@ a {
   border-top: 3px dashed;
 }
 
+/* Real-time map legend */
+.legend-toggle {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.legend-toggle[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+}
+
+.legend-levels {
+  margin-top: 8px;
+  list-style: none;
+  padding: 0;
+}
+
+.legend-levels li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.legend-levels span {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  opacity: 0.8;
+}
+
+.legend-note {
+  max-width: 190px;
+  margin-top: 6px;
+  color: var(--muted);
+}
+
 /* Route list beside the map */
 .route-list {
   display: flex;

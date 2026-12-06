@@ -245,4 +245,46 @@ export class LiveFeed {
       ...this.status(),
     };
   }
+
+  // Every stop as GeoJSON points for the map, with the stop's live deviation:
+  // the average delay of the next incoming bus on each route due within the
+  // horizon (as the stop panel's "All routes" metric), and its level. Stops
+  // with no such bus have avgDelaySec null.
+  async stopsOverview() {
+    const { stops } = await this.loadStatic();
+    const now = Date.now();
+    const features = [];
+    for (const stop of stops) {
+      if (stop.lat == null || stop.lon == null) continue;
+      const next = new Map(); // route -> {at, delaySeconds}
+      for (const v of this.byStop.get(stop.stopId) ?? []) {
+        if (v.cancelled || v.skipped) continue;
+        const event = v.arrival ?? v.departure;
+        const at = (event?.time ?? event?.scheduledTime ?? 0) * 1000;
+        if (at < now || at > now + HORIZON_MS) continue;
+        const route = normRoute(v.routeId);
+        if (!next.has(route) || at < next.get(route).at) {
+          next.set(route, { at, delaySeconds: v.arrival?.delaySeconds ?? v.departure?.delaySeconds ?? null });
+        }
+      }
+      const delays = [...next.values()].map((n) => n.delaySeconds).filter((d) => d != null);
+      const avgDelaySec = delays.length ? Math.round(delays.reduce((a, b) => a + b, 0) / delays.length) : null;
+      features.push({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [stop.lon, stop.lat] },
+        properties: {
+          stopId: stop.stopId,
+          code: stop.code,
+          name: stop.name,
+          // Comma-separated: map libraries return array properties as JSON strings.
+          routes: stop.routes.join(","),
+          avgDelaySec,
+          absDelaySec: avgDelaySec == null ? null : Math.abs(avgDelaySec),
+          level: punctuality(avgDelaySec),
+          buses: delays.length,
+        },
+      });
+    }
+    return { type: "FeatureCollection", features, ...this.status() };
+  }
 }

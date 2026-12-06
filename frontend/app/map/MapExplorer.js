@@ -1,12 +1,72 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { MdClose, MdSearch } from "react-icons/md";
-import { delayColour, delayDomain, formatDelay } from "./colours";
+import { LEVELS, delayColour, delayDomain, formatDelay } from "./colours";
 import RouteMap from "./RouteMap";
 import StopFinder from "./StopFinder";
 
 const NONE = [];
+// LTC publishes every 30 s and the backend re-reads it on that schedule.
+const LIVE_STOPS_REFRESH_MS = 30_000;
+
+// Every stop with its live deviation (GeoJSON), refreshed; null until loaded
+// or when not enabled.
+function useLiveStops(enabled) {
+  const [stops, setStops] = useState(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let controller;
+    const load = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const res = await fetch("/api/live/stops", { signal: controller.signal });
+        if (res.ok) setStops(await res.json());
+      } catch {
+        // Keep the last stops; the next refresh tries again.
+      }
+    };
+    load();
+    const id = setInterval(load, LIVE_STOPS_REFRESH_MS);
+    return () => {
+      clearInterval(id);
+      controller?.abort();
+    };
+  }, [enabled]);
+  return enabled ? stops : null;
+}
+
+// Real-time map overlay: the delay circles toggle and their legend.
+function LiveLegend({ showCircles, onToggle }) {
+  return (
+    <div className="legend">
+      <button type="button" className="legend-toggle" aria-pressed={showCircles} onClick={onToggle}>
+        Delay circles {showCircles ? "on" : "off"}
+      </button>
+      {showCircles && (
+        <>
+          <ul className="legend-levels">
+            {LEVELS.map((l) => (
+              <li key={l.key}>
+                <span style={{ background: l.colour }} />
+                {l.label}
+              </li>
+            ))}
+          </ul>
+          <p className="legend-note">Circle size: average delay of the next bus on each route at the stop.</p>
+        </>
+      )}
+      {!showCircles && <p className="legend-note">Click a stop for live arrivals.</p>}
+    </div>
+  );
+}
+
+function coordinates(stops, stopId) {
+  const feature = stops?.features.find((f) => f.properties.stopId === stopId);
+  const [lon, lat] = feature?.geometry.coordinates ?? [null, null];
+  return { lat, lon };
+}
 
 // Sidebar beside the map. mode "historical": click routes to highlight them
 // on the map, coloured by average delay. mode "live": find a stop to see its
@@ -15,6 +75,17 @@ const NONE = [];
 export default function MapExplorer({ mode, routes, children }) {
   const live = mode === "live";
   const [stop, setStop] = useState(null);
+  const [showCircles, setShowCircles] = useState(false);
+  const liveStops = useLiveStops(live);
+  // A stop clicked on the map: its feature properties (routes comma-separated).
+  const selectStop = (p) =>
+    setStop({
+      stopId: p.stopId,
+      code: p.code === "null" ? null : (p.code ?? null),
+      name: p.name === "null" ? null : (p.name ?? null),
+      routes: p.routes ? String(p.routes).split(",") : [],
+      ...coordinates(liveStops, p.stopId),
+    });
   const [selected, setSelected] = useState([]);
   const [hovered, setHovered] = useState(null);
   const [filter, setFilter] = useState("");
@@ -86,7 +157,11 @@ export default function MapExplorer({ mode, routes, children }) {
           showDelays={!live}
           hovered={hovered}
           onHover={setHovered}
+          stops={liveStops}
+          showCircles={showCircles}
+          onStopClick={selectStop}
         />
+        {live && <LiveLegend showCircles={showCircles} onToggle={() => setShowCircles((on) => !on)} />}
         {children}
       </div>
     </div>

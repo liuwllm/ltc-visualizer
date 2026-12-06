@@ -70,6 +70,12 @@ app.get("/stops", async (req, res) => {
   res.json({ stops: await live.search(String(req.query.q ?? "")) });
 });
 
+// GET /live/stops: every stop as GeoJSON with its live deviation (average
+// delay of the next bus on each route), for the real-time map.
+app.get("/live/stops", async (req, res) => {
+  res.json(await live.stopsOverview());
+});
+
 // GET /stops/<stopId>: the stop, the routes serving it, and live arrivals
 // (predicted vs scheduled) from LTC's TripUpdates feed, refreshed every 30 s.
 app.get("/stops/:stopId", async (req, res) => {

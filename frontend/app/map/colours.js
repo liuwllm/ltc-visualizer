@@ -49,3 +49,12 @@ export function delayColour(seconds, domain) {
   }
   return stops[1];
 }
+
+// Live deviation levels (backend live.js / StopFinder thresholds): early = over
+// 1 min early, on time = within 1 min, late = over 1 min, very late = over 5 min.
+export const LEVELS = [
+  { key: "early", label: "Early (> 1 min)", colour: "#e5a800" },
+  { key: "on-time", label: "On time (± 1 min)", colour: "#4c9a2a" },
+  { key: "late", label: "Late (> 1 min)", colour: "#f07c1b" },
+  { key: "very-late", label: "Very late (> 5 min)", colour: "#d92d20" },
+];
