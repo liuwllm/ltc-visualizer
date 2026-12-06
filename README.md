@@ -2,16 +2,18 @@
 
 Collects London Transit Commission GTFS-realtime data into MongoDB for a
 dashboard (speed, schedule deviation, active vehicles, bunching,
-on-time/early/late %).
+on-time/early/late %), and archives every raw feed version byte for byte
+(VM -> laptop -> external drive; see [Raw archive](#raw-archive)).
 
 ## Run
 
 ```bash
-docker compose up -d            # MongoDB on 127.0.0.1:27017 (no auth, localhost only) + poller
+docker compose up -d            # MongoDB on 127.0.0.1:27017 (no auth, localhost only)
+                                # + fetcher (saves raw feeds to ./data/raw) + poller (stores them in Mongo)
                                 # + backend (Express) on 127.0.0.1:3000; GET /health pings Mongo
                                 # + Polaris dashboard (Next.js) on http://localhost:3001
 docker compose up -d --build    # rebuild after code changes
-docker compose logs -f poller   # follow poller logs
+docker compose logs -f poller   # follow poller logs (fetcher: docker compose logs -f fetcher)
 docker compose down             # stop (Mongo data is kept in the volume)
 ```
 
@@ -46,14 +48,18 @@ would mix real LTC data in.
 
 Each realtime feed has its own collection, with **one document per vehicle
 per feed version**. Fields used for queries are plain BSON with descriptive
-names, and each document also keeps that vehicle's **untrimmed protobuf
-message** in case a field that isn't broken out yet is needed later.
-`collector/db.py` documents the full schema.
+names. The untrimmed feeds aren't in Mongo: every version is kept as a raw
+`.pb` file instead (see [Raw archive](#raw-archive)). `collector/db.py`
+documents the full schema.
 
-| collection | one document per | key fields | raw protobuf |
-|------------|------------------|------------|--------------|
-| `ltc.trip_updates` | bus, for the trip it's on | `feedTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `startDate`, `directionId`, `shapeId`, `nextStop`, `delaySeconds`, `stopTimeUpdates` (every stop LTC listed) | `rawTripUpdate` (`TripUpdate`) |
-| `ltc.vehicle_observations` | vehicle with a position | `feedTimestamp`, `positionTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `location` (GeoJSON point), `bearing`, `speedMetersPerSecond`, `currentStopSequence`/`currentStopId`/`currentStatus`, occupancy | `rawVehiclePosition` (`VehiclePosition`) |
+| collection | one document per | key fields |
+|------------|------------------|------------|
+| `ltc.trip_updates` | bus, for the trip it's on | `feedTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `startDate`, `directionId`, `shapeId`, `nextStop`, `delaySeconds`, `stopTimeUpdates` (every stop LTC listed) |
+| `ltc.vehicle_observations` | vehicle with a position | `feedTimestamp`, `positionTimestamp`, `vehicleId`, `tripId`, `routeNumber`, `location` (GeoJSON point), `bearing`, `speedMetersPerSecond`, `currentStopSequence`/`currentStopId`/`currentStatus`, occupancy |
+
+Documents written before the raw archive (with `rawTripUpdate` /
+`rawVehiclePosition` bytes) are in `trip_updates_legacy` /
+`vehicle_observations_legacy` once `archive/vm/convert-legacy.sh` has run.
 
 Documents are kept indefinitely: there is no TTL index (the poller and the
 migration drop the one earlier versions created). Both collections have an
@@ -88,9 +94,10 @@ Notes for building metrics:
   VehiclePositions' `currentStopSequence`, which LTC often reports several
   stops ahead of the bus when it doesn't also send `currentStatus`.
 
-**Storage:** a midday sample gives ~8 KB of BSON per `trip_updates` document
+**Storage:** a midday sample gave ~8 KB of BSON per `trip_updates` document
 (mostly `stopTimeUpdates`) and ~0.5 KB per `vehicle_observations` document,
-before Mongo's zstd compression (~5x). Projected over 35 days with midday
+before Mongo's zstd compression (~5x). That was measured while documents
+still held the raw protobuf, so documents are smaller now. Projected over 35 days with midday
 numbers of buses all day, that's roughly **11 GB for `trip_updates` and
 1.4 GB for `vehicle_observations`**, plus indexes; fewer buses run at night,
 so expect less. Nothing expires, so storage keeps growing: the poller logs the
@@ -157,6 +164,13 @@ deviation: the average delay of the next incoming bus on each route (and how
 many are early / on time / late), for all routes and for the routes ticked in
 the list. These are live predictions, not a track record.
 
+`GET /live/stops` returns every stop as GeoJSON with that same all-routes
+deviation (`avgDelaySec`, `absDelaySec`, `level`, `buses`; null without a bus
+due). The real-time map draws each stop as a clickable dot (click opens the
+stop panel) and, with **Delay circles** on, a circle per stop whose area is
+proportional to the size of its average delay, coloured by level: amber early,
+green on time, orange late, red very late. It refreshes every 30 s.
+
 Stop names and the routes serving each stop come from the static GTFS
 (`gtfs_stops.route_ids`, built from `stop_times.txt`). Versions imported
 before that field existed are filled in by the poller's next static GTFS
@@ -167,25 +181,38 @@ trip's first stop from the static GTFS version it matched (`gtfsVersion`).
 
 ## Polling and retries
 
-- **Each feed is polled independently**: TripUpdates, VehiclePositions and
-  the static GTFS each run in their own thread with their own schedule, HTTP
-  session, de-duplication and backoff. A slow or failing feed doesn't delay or
-  stop the others.
-- TripUpdates uses the latest VehiclePositions trip assignments to pick each
-  bus's current trip, if they're under `max(120 s, 2 × the VehiclePositions
-  interval)` old; otherwise it picks from its own data. It never waits for
-  VehiclePositions.
-- Each request sends `If-None-Match`, so an unchanged feed (`304`) is
-  skipped, and a version whose feed timestamp is already stored is skipped
-  too. One request per feed at a time; no catch-up bursts after a delay.
-- LTC currently publishes both realtime feeds every 30 s, so polling faster
-  than that only produces `304`s.
+The **fetcher** (`collector/fetcher.py`) is the only thing that downloads the
+realtime feeds for storage (the backend's live stop arrivals fetch
+TripUpdates separately). The **poller** (`collector/poller.py`) reads the
+fetcher's files and never requests the feeds.
+
+- **Each feed is fetched independently**, in its own thread: TripUpdates every
+  60 s and VehiclePositions every 30 s, **aligned to the clock** (the next
+  multiple of the interval in UTC, so both feeds share timestamps at
+  :00). The HTTP timeout is 20 s, so fetches of a feed never overlap. LTC
+  serves the feeds over http only (https connections fail).
+- Each request sends `If-None-Match`: an unchanged feed (`304`) writes no
+  file. A `200` with a non-empty body is saved exactly as received; anything
+  else is logged and writes no file.
 - **LTC request failures** (rate limiting, 5xx, timeouts, network) back off
   exponentially per feed: that feed's interval, then doubling up to 10
-  minutes. A `Retry-After` header is honoured (up to 1 hour). The normal
-  interval resumes after the next successful poll.
+  minutes. A `Retry-After` header is honoured (up to 1 hour). Fetching then
+  resumes on the next aligned mark.
+- **The poller** looks for new files every 5 s and handles each feed's files
+  strictly oldest first. Its watermark is the newest stored `feedTimestamp`:
+  on startup it resumes with files polled after that minus
+  `WATERMARK_MARGIN_S` (120 s). Versions already stored are skipped.
+- **Pairing:** a TripUpdates file uses the trip assignments from the newest
+  VehiclePositions file polled at or before it and at most `max(120 s, 2 ×
+  the VehiclePositions interval)` older; otherwise it picks trips from its own
+  data. A TripUpdates file waits until VehiclePositions processing has
+  passed its poll time (or 120 s after it), so catching up after downtime
+  gives the same result as live processing.
+- A file that can't be parsed is logged, added to `data/state/failed.log`,
+  and skipped; the raw file is kept.
 - **MongoDB** is retried with backoff (1 s up to 60 s) at startup; after that,
-  a failed insert is retried on the next poll.
+  a failed insert retries the same file (5 s doubling to 60 s), and nothing
+  later is stored first.
 
 ## Static GTFS
 
@@ -221,9 +248,123 @@ Lookups (each takes the Mongo `Database`):
 | `MONGO_DB` | `ltc` (also passed to the poller and backend by `docker-compose.yml`; `ltc_dev` for seeded fake data) |
 | `TRIP_UPDATES_COLLECTION` | `trip_updates` |
 | `VEHICLE_POSITIONS_COLLECTION` | `vehicle_observations` |
-| `TRIP_UPDATES_POLL_INTERVAL_S` | `POLL_INTERVAL_S`, which defaults to `60` |
-| `VEHICLE_POSITIONS_POLL_INTERVAL_S` | `30` (LTC publishes every 30 s; denser tracks for stop arrival times) |
+| `TRIP_UPDATES_POLL_INTERVAL_S` | `POLL_INTERVAL_S`, which defaults to `60` (fetcher) |
+| `VEHICLE_POSITIONS_POLL_INTERVAL_S` | `30` (fetcher; LTC publishes every 30 s; denser tracks for stop arrival times) |
+| `TRIP_UPDATES_URL` / `VEHICLE_POSITIONS_URL` | LTC's `http://gtfs.ltconline.ca/...` `.pb` feeds (fetcher; the backend uses `TRIP_UPDATES_URL` too) |
+| `HTTP_TIMEOUT_S` | `20` (fetcher) |
+| `DISK_WARN_FREE_GB` | `5` (fetcher: loud warning when less is free under `data/raw`) |
+| `RAW_DIR` / `RECONSTRUCTED_DIR` | `/data/raw` / `/data/reconstructed` (inside the containers; `./data/...` on the host) |
+| `SCAN_INTERVAL_S` | `5` (poller: how often it looks for new files) |
+| `WATERMARK_MARGIN_S` | `120` (poller, and the laptop's `pull.sh`) |
 | `STORAGE_BUDGET_GB` | `12`, used only for the hourly storage log (days until the budget is used up) |
 | `STORE_VEHICLE_POSITIONS` | `1` |
 | `LIVE_FEED_POLL_INTERVAL_S` | `30` (backend: how often the live stop arrivals re-fetch TripUpdates) |
 | `STATIC_GTFS_URL` | `https://www.londontransit.ca/gtfsfeed/google_transit.zip` |
+
+## Raw archive
+
+Every feed version is kept as LTC sent it, byte for byte (never trimmed,
+re-encoded or compressed), on its way from the VM to the laptop to an
+external drive:
+
+```
+VM (Docker)                       laptop (WSL, Task Scheduler)        external drive
+fetcher -> data/raw/*.pb  ──pull.sh 15:00──>  LOCAL_ROOT/store  ──move.sh 20:00──>  E:\ltc-archive
+              └─ poller -> MongoDB (watermark decides what pull.sh may delete on the VM)
+```
+
+### Files
+
+`data/raw/YYYY/MM/DD/YYYYMMDDTHHMMSSZ_<feed>.pb`, `<feed>` = `trip_updates`
+or `vehicle_positions`, timestamped with the UTC poll time (names sort
+chronologically and are valid on NTFS/exFAT). Each file is written as
+`<name>.tmp` in the same folder, fsynced, then renamed, so a file only
+appears under its final name once it's complete; everything reading these
+folders ignores `*.tmp`. The poller mounts `data/raw` read-only. `data/` is
+excluded from git and from Docker build contexts.
+
+`data/reconstructed/` (same layout, timestamped by feed timestamp) holds
+files rebuilt from the bytes older documents kept in Mongo. They're partial:
+only each bus's current trip was kept, and documents converted from the old
+`snapshots` collection hold trimmed messages. They're never in `data/raw`, so
+the poller never reads them.
+
+### Switching an existing install over (one-off, on the VM)
+
+```bash
+docker compose exec mongo mongodump --archive=/data/db/backup.archive   # back up first
+archive/vm/convert-legacy.sh --dry-run   # only counts
+archive/vm/convert-legacy.sh
+```
+
+It starts the fetcher, stops the poller, renames `trip_updates` /
+`vehicle_observations` to `*_legacy` and recreates them empty (so the backend
+needs no changes), starts everything, then rebuilds `.pb` files from the
+legacy documents into `data/reconstructed` and copies their other fields into
+the live collections (`collector/convert_legacy.py`). Historical pages show
+partial history until it finishes. Safe to rerun. Drop the `_legacy`
+collections yourself once satisfied.
+
+### Laptop scripts (`archive/laptop/`)
+
+Bash scripts in WSL, started by Windows Task Scheduler (WSL doesn't need to
+be open). Settings live in `config.local.sh` (copy
+`config.local.sh.example`; see `config.sh` for all of them). Logs:
+`~/.local/state/ltc-archive/logs/` (per-file details of each pull in
+`logs/runs/`).
+
+- **`pull.sh`** (daily 15:00): lists every completed `.pb` file on the VM's
+  `data/raw` and `data/reconstructed`, checks there's room for it plus
+  `PULL_MARGIN_BYTES` (1 GB) locally, downloads to `LOCAL_ROOT/staging`,
+  verifies each file by sha256 against the VM's copy and moves it into
+  `LOCAL_ROOT/store`. It then deletes on the VM, by exact name, only files
+  that are verified and, for `data/raw`, polled at or before the newest
+  stored `feedTimestamp` of that feed minus `WATERMARK_MARGIN_S`. If Mongo
+  can't be read, no raw files are deleted. Files left behind are checked
+  again next run. Low on space: nothing is copied, a Windows message box says
+  how much is needed and free, and `logs/alerts/low-storage.txt` is written.
+- **`move.sh`** (daily 20:00): copies every file in `LOCAL_ROOT/store` to
+  `EXTERNAL_DRIVE_LETTER:\EXTERNAL_DEST_DIR` (keeping date folders), verifies
+  each copy by sha256, then deletes the local original. A file that fails
+  verification is kept. If the drive isn't plugged in, it logs that and exits
+  0; one plugged in after WSL started is mounted with `sudo -n mount -t
+  drvfs` (allowed by `setup-sudoers.sh`).
+- Both share one `flock` lock: a pull exits if the lock is held; a move waits
+  up to `MOVE_LOCK_WAIT` (1 h) for a running pull.
+- Exit status: `0` done or nothing to do, `1` error, `3` skipped for lack of
+  space. It shows as the task's "Last Run Result".
+- Keep `LOCAL_ROOT` on a Windows drive (`/mnt/<x>/...`) if you can: files
+  deleted inside the WSL filesystem don't give space back to Windows unless
+  the WSL disk is in sparse mode (`wsl --manage Ubuntu --set-sparse true`).
+
+**Task Scheduler settings** (`register-tasks.ps1`): tasks `\LTC archive\LTC
+pull` and `LTC move`, run only while you're logged on, run as soon as
+possible after a missed start, allowed on battery (not stopped when switching
+to battery), no second instance, time limits 4 h 30 min (pull, so it ends
+before the move) and 6 h (move), wake-to-run off unless `-WakeToRun`. They
+run `conhost.exe --headless wsl.exe -d Ubuntu -u liuwllm --exec bash
+<script>`, so no window opens.
+
+**SSH:** the scripts use a dedicated key without a passphrase
+(`~/.ssh/ltc_archive`, created by `setup-ssh.sh`). On the VM it's restricted
+by `restrict,command="/usr/local/bin/ltc-archive-gate"` in root's
+`authorized_keys`: `archive/vm/ltc-archive-gate` only lists, checksums, sends
+(as a tar stream) and deletes `.pb` files under `data/raw` and
+`data/reconstructed` whose paths match the naming exactly, and reads the
+Mongo watermark. Anything else is refused and logged to
+`/var/log/ltc-archive-gate.log`. Its settings (`DATA_DIR`, Mongo container
+and database) can be overridden in `/etc/ltc-archive-gate.conf`.
+
+### One-time laptop setup
+
+```bash
+cp archive/laptop/config.local.sh.example archive/laptop/config.local.sh   # then edit it
+archive/laptop/setup-ssh.sh --install   # key + gate on the VM; asks for your ~/.ssh/vps passphrase
+archive/laptop/setup-sudoers.sh         # asks for your sudo password once
+```
+
+Then, in PowerShell (as yourself, not as administrator):
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File \\wsl.localhost\Ubuntu\home\liuwllm\ltc-visualizer\archive\laptop\register-tasks.ps1
+```

@@ -1,0 +1,9 @@
+# Copy to config.local.sh (gitignored) and adjust. See config.sh for every
+# setting and its default.
+
+LOCAL_ROOT=/mnt/d/ltc-archive      # required: where pulled files are kept
+EXTERNAL_DRIVE_LETTER=E            # required for move.sh
+EXTERNAL_DEST_DIR=ltc-archive      # folder on the external drive
+
+# VM_HOST=159.89.116.149
+# VM_DATA_DIR=/root/ltc-visualizer/data

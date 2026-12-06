@@ -22,6 +22,28 @@ services:
       timeout: 5s
       retries: 3
 
+  # The only downloader of the realtime feeds for storage: saves each new
+  # version as a raw .pb file under ./data/raw (see collector/fetcher.py).
+  fetcher:
+    build: .
+    container_name: ltc-fetcher
+    restart: unless-stopped
+    command: ["python", "fetcher.py"]
+    environment:
+      TRIP_UPDATES_POLL_INTERVAL_S: ${TRIP_UPDATES_POLL_INTERVAL_S:-60}
+      VEHICLE_POSITIONS_POLL_INTERVAL_S: ${VEHICLE_POSITIONS_POLL_INTERVAL_S:-30}
+      DISK_WARN_FREE_GB: ${DISK_WARN_FREE_GB:-5}
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      # Temp and final files are on this one mount, so the rename is atomic.
+      - ./data/raw:/data/raw
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  # Stores the fetcher's files in Mongo; reads them read-only.
   poller:
     build: .
     container_name: ltc-poller
@@ -30,7 +52,11 @@ services:
       # Set in .env (see .env.example). Uses the service name, not localhost.
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
       MONGO_DB: ${MONGO_DB:-ltc}
+      VEHICLE_POSITIONS_POLL_INTERVAL_S: ${VEHICLE_POSITIONS_POLL_INTERVAL_S:-30}
       PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./data/raw:/data/raw:ro
+      - ./data/state:/data/state
     depends_on:
       mongo:
         condition: service_healthy
@@ -75,6 +101,22 @@ services:
       options:
         max-size: 10m
         max-file: "3"
+
+  # One-off conversion of the old collections (collector/convert_legacy.py);
+  # only started by `docker compose run --rm convert ...`.
+  convert:
+    build: .
+    profiles: ["tools"]
+    entrypoint: ["python", "convert_legacy.py"]
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
+      MONGO_DB: ${MONGO_DB:-ltc}
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./data/reconstructed:/data/reconstructed
+    depends_on:
+      mongo:
+        condition: service_healthy
 
 volumes:
   mongo-data:

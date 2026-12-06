@@ -1,9 +1,8 @@
 """Parse LTC's GTFS-realtime protobufs and turn them into MongoDB documents.
 
-Each feed version becomes one document per vehicle. The fields we query are
-plain BSON (see db.py for the schema), and the vehicle's untrimmed protobuf
-message is kept alongside as bytes (`rawTripUpdate` / `rawVehiclePosition`)
-in case a field we don't break out yet is needed later.
+Each feed version becomes one document per vehicle, with the fields we query
+as plain BSON (see db.py for the schema). The untrimmed feed itself is kept as
+a raw .pb file by the fetcher (fetcher.py), not in MongoDB.
 
 * TripUpdates -- the raw feed is ~3.8 MB/poll: ~1,500 trips, most with no bus
   assigned yet. A bus usually has two trips: the one it is on and its next
@@ -229,7 +228,6 @@ def trip_update_document(
         "nextStop": next_stop_doc,
         "delaySeconds": stop_delay(next_stop_doc),
         "stopTimeUpdates": [_stop_doc(stop) for stop in trip_update.stop_time_update],
-        "rawTripUpdate": trip_update.SerializeToString(),
     }
 
 
@@ -288,7 +286,6 @@ def vehicle_position_documents(feed: gtfs.FeedMessage) -> list[dict]:
                 else None
             ),
             "occupancyPercentage": _optional(vehicle, "occupancy_percentage"),
-            "rawVehiclePosition": vehicle.SerializeToString(),
         })
     return documents
 

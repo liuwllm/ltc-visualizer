@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Forced command for the laptop archive key (root's authorized_keys):
+#
+#   restrict,command="/usr/local/bin/ltc-archive-gate" ssh-ed25519 AAAA... ltc-archive
+#
+# The key can do nothing but the requests below. Each request is a single
+# word (SSH_ORIGINAL_COMMAND); file lists come on stdin, one path per line,
+# relative to DATA_DIR and matching the raw file naming exactly:
+#
+#   (raw|reconstructed)/YYYY/MM/DD/YYYYMMDDTHHMMSSZ_(trip_updates|vehicle_positions).pb
+#
+#   list       print "<size> <path>" for every completed .pb file
+#   sha256     print "<sha256>  <path>" for each path on stdin
+#   tar        write an uncompressed tar of the paths on stdin to stdout
+#   rm         delete exactly the paths on stdin; print "deleted <path>"
+#   watermark  print "<feed> <unix seconds>" (or "<feed> none"): the newest
+#              stored feedTimestamp of each realtime collection
+#
+# A request with any invalid path is refused as a whole. Everything is
+# logged to LOG_FILE.
+#
+# Settings: /etc/ltc-archive-gate.conf (shell syntax) can override these.
+set -euo pipefail
+
+DATA_DIR=/root/ltc-visualizer/data
+MONGO_CONTAINER=ltc-mongo
+MONGO_DB=ltc
+TRIP_UPDATES_COLLECTION=trip_updates
+VEHICLE_POSITIONS_COLLECTION=vehicle_observations
+LOG_FILE=/var/log/ltc-archive-gate.log
+# shellcheck source=/dev/null
+[[ -f /etc/ltc-archive-gate.conf ]] && . /etc/ltc-archive-gate.conf
+
+REL_RE='^(raw|reconstructed)/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]{8}T[0-9]{6}Z_(trip_updates|vehicle_positions)\.pb$'
+
+log() { local client=${SSH_CLIENT:-local}; printf '%s %s %s\n' "$(date -u +%FT%TZ)" "${client%% *}" "$*" >>"$LOG_FILE" 2>/dev/null || true; }
+refuse() { log "REFUSED: $*"; echo "ltc-archive-gate: $*" >&2; exit 2; }
+
+# Read stdin into $paths, refusing the request unless every line is a valid
+# path to an existing regular file (not a symlink) inside DATA_DIR.
+read_paths() {
+  local data_real path real
+  data_real=$(realpath -e "$DATA_DIR")
+  paths=()
+  while IFS= read -r path || [[ -n "$path" ]]; do
+    [[ -z "$path" ]] && continue
+    [[ "$path" =~ $REL_RE ]] || refuse "invalid path: ${path:0:200}"
+    if [[ ! -e "$DATA_DIR/$path" ]]; then
+      paths+=("$path")  # gone already; the request decides what that means
+      continue
+    fi
+    [[ -f "$DATA_DIR/$path" && ! -L "$DATA_DIR/$path" ]] || refuse "not a regular file: $path"
+    real=$(realpath -e "$DATA_DIR/$path")
+    [[ "$real" == "$data_real/$path" ]] || refuse "path leaves $DATA_DIR: $path"
+    paths+=("$path")
+  done
+}
+
+cd "$DATA_DIR" || refuse "no data directory $DATA_DIR"
+request="${SSH_ORIGINAL_COMMAND:-}"
+
+case "$request" in
+  list)
+    dirs=()
+    for dir in raw reconstructed; do [[ -d "$dir" ]] && dirs+=("$dir"); done
+    count=0
+    if ((${#dirs[@]})); then
+      while IFS= read -r line; do
+        [[ "${line#* }" =~ $REL_RE ]] || continue  # skips *.tmp and anything else
+        printf '%s\n' "$line"
+        count=$((count + 1))
+      done < <(find "${dirs[@]}" -type f -name '*.pb' -printf '%s %p\n')
+    fi
+    log "list: $count files"
+    ;;
+  sha256)
+    read_paths
+    missing=0
+    for path in "${paths[@]}"; do
+      if [[ -f "$path" ]]; then sha256sum -- "$path"; else missing=$((missing + 1)); fi
+    done
+    log "sha256: ${#paths[@]} paths, $missing missing"
+    ;;
+  tar)
+    read_paths
+    existing=()
+    for path in "${paths[@]}"; do [[ -f "$path" ]] && existing+=("$path"); done
+    log "tar: ${#existing[@]} of ${#paths[@]} files"
+    if ((${#existing[@]})); then
+      printf '%s\n' "${existing[@]}" | tar -cf - --no-recursion --verbatim-files-from -T -
+    else
+      tar -cf - --files-from /dev/null
+    fi
+    ;;
+  rm)
+    read_paths
+    deleted=0
+    declare -A day_dirs=()
+    for path in "${paths[@]}"; do
+      if [[ -f "$path" ]]; then
+        rm -f -- "$path"
+        printf 'deleted %s\n' "$path"
+        log "rm: $path"
+        deleted=$((deleted + 1))
+        day_dirs["${path%/*}"]=1
+      fi
+    done
+    # Tidy up emptied day folders, except today's and yesterday's (UTC), which
+    # the fetcher may still write to.
+    today=$(date -u +%Y/%m/%d); yesterday=$(date -u -d yesterday +%Y/%m/%d)
+    for dir in "${!day_dirs[@]}"; do
+      [[ "$dir" == */"$today" || "$dir" == */"$yesterday" ]] && continue
+      rmdir -- "$dir" 2>/dev/null || true
+    done
+    log "rm: deleted $deleted of ${#paths[@]} requested"
+    ;;
+  watermark)
+    docker exec "$MONGO_CONTAINER" mongosh --quiet "$MONGO_DB" --eval "
+      for (const [feed, name] of [['trip_updates', '$TRIP_UPDATES_COLLECTION'],
+                                  ['vehicle_positions', '$VEHICLE_POSITIONS_COLLECTION']]) {
+        const newest = db.getCollection(name).find({}, {feedTimestamp: 1})
+          .sort({feedTimestamp: -1}).limit(1).toArray()[0];
+        print(feed + ' ' + (newest ? Math.floor(newest.feedTimestamp.getTime() / 1000) : 'none'));
+      }"
+    log "watermark"
+    ;;
+  *)
+    refuse "unknown request: ${request:0:200}"
+    ;;
+esac

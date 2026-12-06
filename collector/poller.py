@@ -1,35 +1,55 @@
-"""Poll LTC's feeds and store one document per vehicle in MongoDB.
+"""Store LTC's realtime feeds in MongoDB, one document per vehicle, reading
+the raw .pb files the fetcher saves (fetcher.py). The poller itself never
+downloads the realtime feeds.
 
-Each feed is its own job, in its own thread, with its own HTTP session,
-schedule, ETag, de-duplication and backoff, so a slow or failing feed never
-holds up the others:
+Each job runs in its own thread:
 
-* TripUpdates       every TRIP_UPDATES_POLL_INTERVAL_S      -> trip updates collection
-* VehiclePositions  every VEHICLE_POSITIONS_POLL_INTERVAL_S -> vehicle positions collection
-* static GTFS       daily (static_gtfs.py)
+* VehiclePositions  files under RAW_DIR -> vehicle positions collection
+* TripUpdates       files under RAW_DIR -> trip updates collection
+* static GTFS       downloaded daily (static_gtfs.py)
+* storage stats     hourly log
 
-Picking each bus's current trip from TripUpdates uses the most recent
-VehiclePositions trip assignments if they're recent enough; it never waits for
-them.
+Raw files are read-only here (the poller mounts RAW_DIR read-only); *.tmp
+files are ignored.
+
+Watermark: the newest stored feedTimestamp of each collection. On startup a
+feed resumes with files whose poll time is after (watermark -
+WATERMARK_MARGIN_S); after that, the last handled file is tracked in memory.
+Feed versions already stored are skipped, and the unique {vehicleId,
+feedTimestamp} index drops duplicates. Files of a feed are handled strictly
+oldest first: if MongoDB fails, the same file is retried and nothing later is
+stored before it. The laptop's pull relies on this when it deletes files on
+the VM (only those polled at or before the watermark minus the margin).
+
+Pairing: a TripUpdates file uses the vehicle trip assignments from the newest
+VehiclePositions file polled at or before it and at most
+VEHICLE_TRIPS_MAX_AGE_S older, else picks trips from its own data. A
+TripUpdates file waits until VehiclePositions processing has passed its poll
+time, or until VEHICLE_TRIPS_MAX_AGE_S after its poll time, so catching up
+after downtime gives the same result as live processing.
+
+A file that can't be parsed is logged, appended to FAILED_LOG, and skipped;
+the raw file stays on disk.
 
 Building documents lives in feeds.py and storage (with the schema) in db.py.
-Set STORE_VEHICLE_POSITIONS=0 to skip VehiclePositions.
+Set STORE_VEHICLE_POSITIONS=0 to skip storing VehiclePositions (TripUpdates
+then doesn't wait for it, but still pairs with its files).
 
 Run:  python collector/poller.py
 """
 
 from __future__ import annotations
 
-import email.utils
 import logging
 import os
-import signal
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
+from google.protobuf.message import DecodeError
 from google.transit import gtfs_realtime_pb2 as gtfs
 from pymongo.collection import Collection
 from pymongo.database import Database
@@ -37,36 +57,29 @@ from pymongo.errors import PyMongoError
 
 import db
 import feeds
+import rawfiles
 import static_gtfs
+from shutdown import Shutdown
 
-TRIP_UPDATES_URL = os.getenv(
-    "TRIP_UPDATES_URL", "http://gtfs.ltconline.ca/TripUpdate/TripUpdates.pb"
-)
-VEHICLE_POSITIONS_URL = os.getenv(
-    "VEHICLE_POSITIONS_URL", "http://gtfs.ltconline.ca/Vehicle/VehiclePositions.pb"
-)
 STORE_VEHICLE_POSITIONS = os.getenv("STORE_VEHICLE_POSITIONS", "1") == "1"
 
-# TripUpdates' default interval (POLL_INTERVAL_S is its older name).
-POLL_INTERVAL_S = int(os.getenv("POLL_INTERVAL_S", "60"))
-TRIP_UPDATES_POLL_INTERVAL_S = int(
-    os.getenv("TRIP_UPDATES_POLL_INTERVAL_S", str(POLL_INTERVAL_S))
-)
-# VehiclePositions is ~12 KB and LTC publishes it every 30 s; polling it that
-# often gives denser tracks for working out when buses reached each stop.
+# The fetcher's VehiclePositions interval; only used for the pairing window.
 VEHICLE_POSITIONS_POLL_INTERVAL_S = int(
     os.getenv("VEHICLE_POSITIONS_POLL_INTERVAL_S", "30")
 )
-# TripUpdates ignores VehiclePositions trip assignments older than this
-# (e.g. while that feed is failing) and picks trips from its own data.
+# TripUpdates ignores VehiclePositions trip assignments older than this and
+# picks trips from its own data.
 VEHICLE_TRIPS_MAX_AGE_S = max(120, 2 * VEHICLE_POSITIONS_POLL_INTERVAL_S)
 
-HTTP_TIMEOUT_S = 20
-# Backoff after consecutive failed LTC requests (rate limiting, outages): the
-# feed's poll interval, then doubling up to this cap. A Retry-After header is
-# honoured up to MAX_RETRY_AFTER_S.
-MAX_BACKOFF_S = 600
-MAX_RETRY_AFTER_S = 3600
+# How often each feed looks for new files.
+SCAN_INTERVAL_S = float(os.getenv("SCAN_INTERVAL_S", "5"))
+# On startup, files polled up to this long before the newest stored
+# feedTimestamp are looked at again (LTC's clock vs the VM's).
+WATERMARK_MARGIN_S = int(os.getenv("WATERMARK_MARGIN_S", "120"))
+STATE_DIR = Path(os.getenv("STATE_DIR", "/data/state"))
+FAILED_LOG = Path(os.getenv("FAILED_LOG", str(STATE_DIR / "failed.log")))
+
+MAX_MONGO_BACKOFF_S = 60
 STATS_INTERVAL_S = 3600
 STATIC_GTFS_CHECK_INTERVAL_S = 86400
 STATIC_GTFS_RETRY_S = 3600  # after a failed check
@@ -75,158 +88,165 @@ log = logging.getLogger("ltc-poller")
 
 
 # --------------------------------------------------------------------------- #
-# Realtime feeds
+# Realtime files
 # --------------------------------------------------------------------------- #
 
-class LatestVehicleTrips:
-    """The newest VehiclePositions trip assignments, shared with TripUpdates."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._vehicle_trips: feeds.VehicleTrips | None = None
-        self._confirmed_at = 0.0
-
-    def set(self, vehicle_trips: feeds.VehicleTrips) -> None:
-        with self._lock:
-            self._vehicle_trips = vehicle_trips
-            self._confirmed_at = time.monotonic()
-
-    def confirm(self) -> None:
-        """The feed hasn't changed, so the current assignments are still fresh."""
-        with self._lock:
-            self._confirmed_at = time.monotonic()
-
-    def get(self) -> feeds.VehicleTrips | None:
-        """The assignments, or None if there are none from the last VEHICLE_TRIPS_MAX_AGE_S."""
-        with self._lock:
-            if time.monotonic() - self._confirmed_at > VEHICLE_TRIPS_MAX_AGE_S:
-                return None
-            return self._vehicle_trips
+def record_failure(raw: rawfiles.RawFile, error: Exception) -> None:
+    log.error("could not parse %s: %s; skipping it (the file stays on disk)",
+              raw.path, error)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(FAILED_LOG, "a") as failed:
+            failed.write(
+                f"{datetime.now(timezone.utc).isoformat()}\t{raw.path}\t{error!r}\n"
+            )
+    except OSError:
+        log.exception("could not append to %s", FAILED_LOG)
 
 
-class FeedPoller:
-    """Fetches one realtime feed and stores each new version of it once.
-
-    Unchanged feeds are skipped by ETag (304) and by feed timestamp.
-    """
+class FileProcessor:
+    """Stores each new feed version found in one feed's raw files, in order."""
 
     name: str
-    url: str
+    feed: str
 
-    def __init__(self, collection: Collection, latest_vehicle_trips: LatestVehicleTrips):
+    def __init__(self, collection: Collection, shutdown: Shutdown):
         self.collection = collection
-        self.latest_vehicle_trips = latest_vehicle_trips
-        self.session = requests.Session()
-        self.etag: str | None = None
+        self.shutdown = shutdown
         self.last_stored_time: datetime | None = db.latest_feed_time(collection)
+        # Poll time of the last file handled; files up to it are done.
+        self.last_handled: datetime | None = (
+            self.last_stored_time - timedelta(seconds=WATERMARK_MARGIN_S)
+            if self.last_stored_time is not None else None
+        )
 
-    def _get(self) -> requests.Response:
-        headers = {"If-None-Match": self.etag} if self.etag else {}
-        response = self.session.get(self.url, headers=headers, timeout=HTTP_TIMEOUT_S)
-        if response.status_code != 304:
-            response.raise_for_status()
-        return response
+    def _ready(self, raw: rawfiles.RawFile) -> bool:
+        return True
 
-    def _documents(self, feed: gtfs.FeedMessage) -> list[dict]:
+    def _documents(self, raw: rawfiles.RawFile, feed: gtfs.FeedMessage) -> list[dict]:
         """One document per vehicle (see feeds.py)."""
         raise NotImplementedError
 
-    def _on_unchanged(self) -> None:
-        pass
+    def _parsed(self, raw: rawfiles.RawFile, feed: gtfs.FeedMessage) -> None:
+        """Called for every parsed file, stored or not."""
 
     def _is_stored(self, feed_time: datetime) -> bool:
         return self.last_stored_time is not None and feed_time <= self.last_stored_time
 
-    def poll_once(self) -> None:
-        response = self._get()
-        if response.status_code == 304:
-            self._on_unchanged()
-            log.info("%s unchanged since last poll; skipping", self.name)
-            return
-        # Only remember the ETag once the snapshot is safely stored, so a
-        # failed insert (e.g. Mongo restarting) is retried next poll, not 304'd.
-        etag = response.headers.get("ETag")
+    def run_once(self) -> None:
+        """Handle every pending file, oldest first."""
+        for raw in rawfiles.list_files(rawfiles.RAW_DIR, self.feed, after=self.last_handled):
+            if self.shutdown.stopping or not self._ready(raw):
+                return
+            self._handle(raw)  # a MongoDB error propagates: retried, not skipped
+            self.last_handled = raw.time
 
-        feed = feeds.parse_feed(response.content)
+    def _handle(self, raw: rawfiles.RawFile) -> None:
+        try:
+            data = raw.path.read_bytes()
+        except FileNotFoundError:
+            log.warning("%s disappeared before it was read; skipping", raw.path)
+            return
+        try:
+            feed = feeds.parse_feed(data)
+        except DecodeError as error:
+            record_failure(raw, error)
+            return
+        self._parsed(raw, feed)
         feed_time = feeds.feed_time(feed)
-        documents = self._documents(feed)
         if self._is_stored(feed_time):
-            self.etag = etag
-            log.info(
-                "%s timestamp %s already stored; skipping", self.name, feed_time.isoformat()
-            )
+            log.info("%s: feed timestamp %s already stored; skipping",
+                     raw.path.name, feed_time.isoformat())
             return
-
+        documents = self._documents(raw, feed)
         static_gtfs.add_static_trip_info(self.collection.database, documents)
         inserted = db.insert_documents(self.collection, documents)
-        self.etag = etag
         self.last_stored_time = feed_time
         log.info(
-            "stored %s %s: %d vehicles%s (raw feed %d B)",
-            self.name, feed_time.isoformat(), len(documents),
+            "stored %s %s from %s: %d vehicles%s (raw feed %d B)",
+            self.name, feed_time.isoformat(), raw.path.name, len(documents),
             "" if inserted == len(documents) else f", {inserted} new",
-            len(response.content),
+            len(data),
         )
 
 
-class TripUpdatesPoller(FeedPoller):
-    name = "TripUpdates"
-    url = TRIP_UPDATES_URL
-
-    def _documents(self, feed: gtfs.FeedMessage) -> list[dict]:
-        return feeds.trip_update_documents(feed, self.latest_vehicle_trips.get())
-
-
-class VehiclePositionsPoller(FeedPoller):
+class VehiclePositionsProcessor(FileProcessor):
     name = "VehiclePositions"
-    url = VEHICLE_POSITIONS_URL
+    feed = rawfiles.VEHICLE_POSITIONS
 
-    def _documents(self, feed: gtfs.FeedMessage) -> list[dict]:
-        # Shared before storing, so TripUpdates gets it even if Mongo is down.
-        self.latest_vehicle_trips.set(feeds.vehicle_trips(feed))
+    def __init__(self, collection: Collection, shutdown: Shutdown):
+        super().__init__(collection, shutdown)
+        self._lock = threading.Lock()
+        # (poll time, vehicle trips) of recently handled files, oldest first.
+        self._history: list[tuple[datetime, feeds.VehicleTrips]] = []
+
+    def _documents(self, raw: rawfiles.RawFile, feed: gtfs.FeedMessage) -> list[dict]:
         return feeds.vehicle_position_documents(feed)
 
-    def _on_unchanged(self) -> None:
-        self.latest_vehicle_trips.confirm()
+    def _parsed(self, raw: rawfiles.RawFile, feed: gtfs.FeedMessage) -> None:
+        cutoff = raw.time - timedelta(minutes=30)
+        with self._lock:
+            self._history.append((raw.time, feeds.vehicle_trips(feed)))
+            self._history = [entry for entry in self._history if entry[0] >= cutoff]
 
-
-def retry_after_s(error: requests.RequestException) -> float | None:
-    """Seconds to wait from the response's Retry-After header, if any."""
-    header = (
-        error.response.headers.get("Retry-After") if error.response is not None else None
-    )
-    if header is None:
+    def vehicle_trips_at(self, time: datetime) -> feeds.VehicleTrips | None:
+        """From the newest handled file polled at or before `time`, if it's
+        within VEHICLE_TRIPS_MAX_AGE_S."""
+        oldest = time - timedelta(seconds=VEHICLE_TRIPS_MAX_AGE_S)
+        with self._lock:
+            for poll_time, trips in reversed(self._history):
+                if poll_time <= time:
+                    return trips if poll_time >= oldest else None
         return None
-    try:
-        return max(0.0, float(header))
-    except ValueError:
-        pass
-    try:  # HTTP-date form
-        retry_at = email.utils.parsedate_to_datetime(header)
-    except (TypeError, ValueError):
-        return None
-    if retry_at.tzinfo is None:
-        retry_at = retry_at.replace(tzinfo=timezone.utc)
-    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
 
 
-def backoff_s(
-    poll_interval_s: int, consecutive_failures: int, error: requests.RequestException
-) -> float:
-    delay_s = min(poll_interval_s * 2 ** (consecutive_failures - 1), MAX_BACKOFF_S)
-    requested_delay_s = retry_after_s(error)
-    if requested_delay_s is not None:
-        delay_s = max(delay_s, min(requested_delay_s, MAX_RETRY_AFTER_S))
-    return delay_s
+def vehicle_trips_from_disk(time: datetime) -> feeds.VehicleTrips | None:
+    """Like VehiclePositionsProcessor.vehicle_trips_at, read from the files."""
+    oldest = time - timedelta(seconds=VEHICLE_TRIPS_MAX_AGE_S)
+    candidates = [
+        raw for raw in rawfiles.list_files(
+            rawfiles.RAW_DIR, rawfiles.VEHICLE_POSITIONS, after=oldest - timedelta(seconds=1)
+        )
+        if raw.time <= time
+    ]
+    for raw in reversed(candidates):
+        try:
+            return feeds.vehicle_trips(feeds.parse_feed(raw.path.read_bytes()))
+        except (OSError, DecodeError):
+            continue
+    return None
 
 
-def realtime_retry_delay(poll_interval_s: int) -> Callable[[int, Exception], float | None]:
-    """Back off on failed LTC requests; retry anything else on schedule."""
-    def retry_delay_s(consecutive_failures: int, error: Exception) -> float | None:
-        if isinstance(error, requests.RequestException):  # rate limited, LTC down, network
-            return backoff_s(poll_interval_s, consecutive_failures, error)
-        return None  # Mongo restarting (pymongo reconnects) or a bad feed
-    return retry_delay_s
+class TripUpdatesProcessor(FileProcessor):
+    name = "TripUpdates"
+    feed = rawfiles.TRIP_UPDATES
+
+    def __init__(
+        self,
+        collection: Collection,
+        shutdown: Shutdown,
+        vehicle_positions: VehiclePositionsProcessor | None,
+    ):
+        super().__init__(collection, shutdown)
+        self.vehicle_positions = vehicle_positions
+
+    def _ready(self, raw: rawfiles.RawFile) -> bool:
+        """Whether VehiclePositions processing has caught up with this file."""
+        if self.vehicle_positions is None:
+            return True
+        handled = self.vehicle_positions.last_handled
+        if handled is not None and handled >= raw.time:
+            return True
+        waited_s = (datetime.now(timezone.utc) - raw.time).total_seconds()
+        return waited_s >= VEHICLE_TRIPS_MAX_AGE_S
+
+    def _documents(self, raw: rawfiles.RawFile, feed: gtfs.FeedMessage) -> list[dict]:
+        vehicle_trips = None
+        if self.vehicle_positions is not None:
+            vehicle_trips = self.vehicle_positions.vehicle_trips_at(raw.time)
+        if vehicle_trips is None:  # e.g. catching up from before this run
+            vehicle_trips = vehicle_trips_from_disk(raw.time)
+        return feeds.trip_update_documents(feed, vehicle_trips)
 
 
 def update_static_gtfs(database: Database, session: requests.Session) -> None:
@@ -234,30 +254,14 @@ def update_static_gtfs(database: Database, session: requests.Session) -> None:
     static_gtfs.check_for_update(database, session)
 
 
+def mongo_retry_delay(consecutive_failures: int, error: Exception) -> float | None:
+    """Retry the same file with backoff: SCAN_INTERVAL_S doubling to 60 s."""
+    return min(SCAN_INTERVAL_S * 2 ** (consecutive_failures - 1), MAX_MONGO_BACKOFF_S)
+
+
 # --------------------------------------------------------------------------- #
 # Jobs
 # --------------------------------------------------------------------------- #
-
-class Shutdown:
-    """Set on SIGINT/SIGTERM; offers a sleep that wakes up on it."""
-
-    def __init__(self):
-        self._event = threading.Event()
-        signal.signal(signal.SIGINT, self._stop)
-        signal.signal(signal.SIGTERM, self._stop)
-
-    @property
-    def stopping(self) -> bool:
-        return self._event.is_set()
-
-    def _stop(self, *_) -> None:
-        if not self.stopping:
-            log.info("Shutting down after current polls")
-        self._event.set()
-
-    def sleep(self, seconds: float) -> None:
-        self._event.wait(max(0.0, seconds))
-
 
 class Job(threading.Thread):
     """Runs `run_once` every `interval_s` in its own thread until shutdown.
@@ -322,9 +326,9 @@ class Job(threading.Thread):
 
 
 def connect_with_retry(
-    client, shutdown: Shutdown, latest_vehicle_trips: LatestVehicleTrips
-) -> tuple[TripUpdatesPoller, VehiclePositionsPoller] | None:
-    """Set up the collections and pollers, retrying with backoff.
+    client, shutdown: Shutdown
+) -> tuple[TripUpdatesProcessor, VehiclePositionsProcessor | None] | None:
+    """Set up the collections and processors, retrying with backoff.
 
     Returns None if shut down before MongoDB became reachable.
 
@@ -335,9 +339,13 @@ def connect_with_retry(
     while True:
         try:
             trip_updates_collection, vehicle_positions_collection = db.open_collections(client)
+            vehicle_positions = (
+                VehiclePositionsProcessor(vehicle_positions_collection, shutdown)
+                if STORE_VEHICLE_POSITIONS else None
+            )
             return (
-                TripUpdatesPoller(trip_updates_collection, latest_vehicle_trips),
-                VehiclePositionsPoller(vehicle_positions_collection, latest_vehicle_trips),
+                TripUpdatesProcessor(trip_updates_collection, shutdown, vehicle_positions),
+                vehicle_positions,
             )
         except PyMongoError as error:
             log.warning("MongoDB unavailable (%s); retrying in %ds", error, retry_delay_s)
@@ -355,33 +363,28 @@ def main() -> None:
     shutdown = Shutdown()
     client = db.connect()
     try:
-        pollers = connect_with_retry(client, shutdown, LatestVehicleTrips())
-        if pollers is None:
+        processors = connect_with_retry(client, shutdown)
+        if processors is None:
             return
-        trip_updates_poller, vehicle_positions_poller = pollers
-        database = trip_updates_poller.collection.database
+        trip_updates, vehicle_positions = processors
+        database = trip_updates.collection.database
         log.info("Connected to MongoDB")
 
         jobs = []
         storage = []
-        if STORE_VEHICLE_POSITIONS:
-            # Started first so TripUpdates usually has trip assignments to use.
-            jobs.append(Job(
-                "vehicle-positions",
-                VEHICLE_POSITIONS_POLL_INTERVAL_S,
-                vehicle_positions_poller.poll_once,
-                realtime_retry_delay(VEHICLE_POSITIONS_POLL_INTERVAL_S),
-                shutdown,
-            ))
-            storage.append(vehicle_positions_poller.collection)
-        jobs.append(Job(
-            "trip-updates",
-            TRIP_UPDATES_POLL_INTERVAL_S,
-            trip_updates_poller.poll_once,
-            realtime_retry_delay(TRIP_UPDATES_POLL_INTERVAL_S),
-            shutdown,
-        ))
-        storage.append(trip_updates_poller.collection)
+        for processor in (vehicle_positions, trip_updates):
+            if processor is None:
+                continue
+            log.info(
+                "%s resumes after files polled at %s (stored up to %s)",
+                processor.name,
+                processor.last_handled.isoformat() if processor.last_handled else "the start",
+                processor.last_stored_time.isoformat() if processor.last_stored_time else "nothing",
+            )
+            # VehiclePositions first, so TripUpdates usually has trips to use.
+            jobs.append(Job(processor.feed, SCAN_INTERVAL_S, processor.run_once,
+                            mongo_retry_delay, shutdown))
+            storage.append(processor.collection)
         static_gtfs_session = requests.Session()
         jobs.append(Job(
             "static-gtfs",
@@ -399,11 +402,10 @@ def main() -> None:
         ))
 
         log.info(
-            "Polling TripUpdates every %ds, VehiclePositions %s, static GTFS daily "
+            "Reading TripUpdates%s files from %s every %.0fs, static GTFS daily, "
             "into %s (kept indefinitely)",
-            TRIP_UPDATES_POLL_INTERVAL_S,
-            f"every {VEHICLE_POSITIONS_POLL_INTERVAL_S}s" if STORE_VEHICLE_POSITIONS else "off",
-            db.MONGO_DB,
+            " and VehiclePositions" if STORE_VEHICLE_POSITIONS else "",
+            rawfiles.RAW_DIR, SCAN_INTERVAL_S, db.MONGO_DB,
         )
         for job in jobs:
             job.start()

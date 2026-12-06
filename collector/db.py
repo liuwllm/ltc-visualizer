@@ -1,8 +1,10 @@
 """MongoDB storage for realtime feed observations.
 
 Storage model: one document per vehicle per feed version, one collection per
-feed, since each feed is polled on its own. Queryable fields are plain BSON;
-each document also keeps that vehicle's untrimmed protobuf message as bytes.
+feed, since each feed is stored on its own. Queryable fields are plain BSON.
+The untrimmed feeds are kept as raw .pb files (fetcher.py), not in MongoDB;
+documents written before that change were moved to "<collection>_legacy" by
+convert_legacy.py, which also rebuilt .pb files from their protobuf bytes.
 Documents are built in feeds.py; static_gtfs.add_static_trip_info fills in
 directionId, shapeId and gtfsVersion from the static GTFS. Unknown values are
 null, never a placeholder like 0.
@@ -20,7 +22,6 @@ null, never a placeholder like 0.
       nextStop:        Stop     # the stop the bus is heading to
       delaySeconds:    int      # nextStop's departure delay, else arrival
       stopTimeUpdates: [Stop]   # every stop LTC listed (usually only those ahead)
-      rawTripUpdate:   Binary   # gtfs_realtime_pb2.TripUpdate, untrimmed
     }
     Stop = {stopSequence, stopId, scheduleRelationship ("SCHEDULED"/"SKIPPED"/...),
             arrival: Event, departure: Event}
@@ -38,7 +39,6 @@ null, never a placeholder like 0.
       currentStopSequence: int, currentStopId: str
       currentStatus:      str   # "STOPPED_AT" / "IN_TRANSIT_TO" / "INCOMING_AT"
       occupancyStatus: str, occupancyPercentage: int
-      rawVehiclePosition: Binary  # gtfs_realtime_pb2.VehiclePosition, untrimmed
     }
 
 Documents converted from the old collections by migrate_snapshots.py also

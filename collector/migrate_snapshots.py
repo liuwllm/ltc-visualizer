@@ -20,7 +20,6 @@ What old data can't provide:
   vehicle label, or (until a static GTFS version matches) shapeId.
 * Missing delays were stored as 0. In a recent sample LTC never sent an exact
   0, but 17% of old delays are 0, so a 0 becomes null (unknown).
-  rawTripUpdate keeps the original value.
 * VehiclePositions has no start date, stop id or occupancy. startDate is
   copied from the same snapshot's trip update for that vehicle and trip when
   there is one (~92% of positions).
