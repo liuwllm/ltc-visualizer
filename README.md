@@ -254,6 +254,7 @@ Lookups (each takes the Mongo `Database`):
 | `HTTP_TIMEOUT_S` | `20` (fetcher) |
 | `DISK_WARN_FREE_GB` | `5` (fetcher: loud warning when less is free under `data/raw`) |
 | `RAW_DIR` / `RECONSTRUCTED_DIR` | `/data/raw` / `/data/reconstructed` (inside the containers; `./data/...` on the host) |
+| `RAW_DIR` (backend) | `/data/local` (this repo's `./data`): `:`-separated folders holding `raw/` and `reconstructed/`, read by the raw data viewer (`/raw`); paths under `/mnt` are the host's |
 | `SCAN_INTERVAL_S` | `5` (poller: how often it looks for new files) |
 | `WATERMARK_MARGIN_S` | `120` (poller, and the laptop's `pull.sh`) |
 | `STORAGE_BUDGET_GB` | `12`, used only for the hourly storage log (days until the budget is used up) |

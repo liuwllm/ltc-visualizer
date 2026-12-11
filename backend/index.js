@@ -3,6 +3,7 @@ import { MongoClient } from "mongodb";
 import { LiveFeed } from "./live.js";
 import { routeMap } from "./map.js";
 import { METRICS } from "./metrics.js";
+import { FEEDS, listDays, listFiles, readFeed } from "./raw.js";
 
 const MONGO_URI = process.env.MONGO_URI ?? "mongodb://localhost:27017";
 const MONGO_DB = process.env.MONGO_DB ?? "ltc";
@@ -85,6 +86,43 @@ app.get("/stops/:stopId", async (req, res) => {
     return;
   }
   res.json(detail);
+});
+
+// GET /raw/days: UTC days with raw or reconstructed feed files, newest first.
+app.get("/raw/days", async (req, res) => {
+  res.json({ days: await listDays() });
+});
+
+// GET /raw/files?date=YYYY-MM-DD[&feed=trip_updates|vehicle_positions]: the
+// raw and reconstructed files of that UTC day, oldest first.
+app.get("/raw/files", async (req, res) => {
+  const feed = req.query.feed || undefined;
+  if (feed && !FEEDS.includes(feed)) {
+    res.status(400).json({ error: `unknown feed ${feed}` });
+    return;
+  }
+  const files = await listFiles(String(req.query.date ?? ""), feed);
+  if (!files) {
+    res.status(400).json({ error: "date must be YYYY-MM-DD" });
+    return;
+  }
+  res.json({ files });
+});
+
+// GET /raw/files/<raw|reconstructed>/<name>: one file, decoded to JSON.
+app.get("/raw/files/:source/:name", async (req, res) => {
+  const { source, name } = req.params;
+  try {
+    const file = await readFeed(source, name);
+    if (!file) {
+      res.status(404).json({ error: `no ${source} file ${name}` });
+      return;
+    }
+    res.json(file);
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    res.status(422).json({ error: err.message });
+  }
 });
 
 const server = app.listen(PORT, () => console.log(`Listening on port ${PORT}`));

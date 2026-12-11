@@ -952,6 +952,148 @@ a {
   font-weight: 500;
 }
 
+/* Raw data viewer */
+.toolbar button.pill {
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.toolbar button.pill.active {
+  color: #fff;
+}
+
+.raw-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  font-size: 13px;
+}
+
+.raw-date select {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.route-clear:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.raw-count {
+  font-size: 12px;
+}
+
+.raw-file-time {
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+
+.raw-source {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.raw-panel {
+  min-width: 0;
+}
+
+.raw-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px !important;
+}
+
+.raw-header {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.raw-header div {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.raw-header dt {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.raw-header dd {
+  margin-top: 2px;
+  font-size: 13px;
+}
+
+.raw-entities-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.route-list .raw-entities {
+  flex: none;
+  overflow: visible;
+  list-style: none;
+  padding: 0;
+}
+
+.raw-entity {
+  border-top: 1px solid var(--border);
+}
+
+.raw-entity summary {
+  display: flex;
+  gap: 10px;
+  padding: 6px 4px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.raw-entity summary:hover {
+  background: var(--bg);
+}
+
+.raw-entity-id {
+  flex-shrink: 0;
+  min-width: 60px;
+  font-weight: 700;
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.raw-entity-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.raw-json {
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 /* Phone: sidebar becomes a top bar */
 @media (max-width: 640px) {
   body {
