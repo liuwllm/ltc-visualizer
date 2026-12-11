@@ -21,6 +21,13 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    # Mongo logs every connection (the healthcheck alone opens one every 30s)
+    # and every slow query: without a cap its log grows until the disk is full.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
 
   # The only downloader of the realtime feeds for storage: saves each new
   # version as a raw .pb file under ./data/raw (see collector/fetcher.py).
@@ -73,9 +80,19 @@ services:
     environment:
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
       MONGO_DB: ${MONGO_DB:-ltc}
+      # ":"-separated folders holding raw/ and reconstructed/, for the raw
+      # data viewer (backend/raw.js). Set in .env; /data/local is this
+      # repo's ./data, and paths under /mnt are the host's own (mounted below).
+      RAW_DIR: ${RAW_DIR:-/data/local}
     ports:
       # Only reachable from this machine, like Mongo.
       - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
+    volumes:
+      # For the raw data viewer, read-only.
+      - ./data:/data/local:ro
+      # WSL's Windows drives (the laptop's archive store, the external drive).
+      # A drive mounted after the backend starts needs a backend restart.
+      - /mnt:/mnt:ro
     depends_on:
       mongo:
         condition: service_healthy
