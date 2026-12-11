@@ -135,5 +135,35 @@ services:
       mongo:
         condition: service_healthy
 
+  # Public https entry point (deploy/caddy/Caddyfile), only on the VM: started
+  # when the "public" profile is on (COMPOSE_PROFILES=public in the VM's .env).
+  # Docker opens these ports to the internet whatever ufw says.
+  caddy:
+    image: caddy:2
+    container_name: ltc-caddy
+    restart: unless-stopped
+    profiles: ["public"]
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:-polaris-ltc.online}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and ACME account: keep, or Caddy re-requests them and can
+      # hit Let's Encrypt's rate limits.
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - frontend
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
 volumes:
   mongo-data:
+  caddy-data:
+  caddy-config:
